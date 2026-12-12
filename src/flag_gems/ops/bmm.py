@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops._hygon_deepmd import bmm_config, is_gfx938
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -26,22 +27,6 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("bmm"),
-    key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=[
-        "log",
-        "log",
-        "log",
-        "align32",
-        "align32",
-    ],
-    flagtune_op_name="bmm",
-    flagtune_expand_op_name="bmm",
-    flagtune_pre_hook=None,
-)
-@triton.heuristics(runtime.get_heuristic_config("bmm"))
 @triton.jit
 def bmm_kernel(
     A,
@@ -154,6 +139,17 @@ def bmm_kernel(
     tl.store(o_ptrs, o, mask_c)
 
 
+_fixed_bmm_kernel = bmm_kernel
+bmm_kernel = libentry()(libtuner(
+    configs=runtime.get_tuned_config("bmm"),
+    key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["log", "log", "log", "align32", "align32"],
+    flagtune_op_name="bmm",
+    flagtune_expand_op_name="bmm",
+    flagtune_pre_hook=None,
+)(triton.heuristics(runtime.get_heuristic_config("bmm"))(_fixed_bmm_kernel)))
+
+
 def bmm(A, B):
     logger.debug("GEMS BMM")
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
@@ -167,25 +163,20 @@ def bmm(A, B):
         triton.cdiv(meta["N"], meta["TILE_N"]),
         batch,
     )
+    config = bmm_config(A, B) if A.dtype == B.dtype == torch.float32 and A.device == B.device else None
+    args = (A, B, out, M, N, K, *A.stride(), *B.stride(), *out.stride())
     with torch_device_fn.device(A.device):
-        bmm_kernel[grid_fn](
-            A,
-            B,
-            out,
-            M,
-            N,
-            K,
-            A.stride(0),
-            A.stride(1),
-            A.stride(2),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            IS_FP64=A.dtype == torch.float64,
-        )
+        if config and is_gfx938(A.device):
+            bm, bn, bk, stages = config
+            logger.debug("GEMS BMM HYGON DEEPMD tile=%s", config)
+            options = {} if stages is None else {"num_stages": stages}
+            _fixed_bmm_kernel[(triton.cdiv(M, bm), triton.cdiv(N, bn), batch)](
+                *args, TILE_M=bm, TILE_N=bn, TILE_K=bk, GROUP_M=1,
+                DIVISIBLE_M=M % bm == 0, DIVISIBLE_N=N % bn == 0,
+                DIVISIBLE_K=K % bk == 0, IS_FP64=False, num_warps=4, **options,
+            )
+        else:
+            bmm_kernel[grid_fn](*args, IS_FP64=A.dtype == torch.float64)
     return out
 
 

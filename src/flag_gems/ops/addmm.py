@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops._hygon_deepmd import addmm_variant, narrow_addmm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -39,15 +40,6 @@ def _accumulate_dot(
     return accumulator + tl.dot(a, b, allow_tf32=False)
 
 
-@libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("addmm"),
-    key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
-    flagtune_op_name="addmm",
-)
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addmm_kernel(
     a_ptr,
@@ -131,6 +123,17 @@ def addmm_kernel(
     tl.store(c_ptrs, result.to(c_ptr.dtype.element_ty), mask=mask)
 
 
+_fixed_addmm_kernel = addmm_kernel
+addmm_kernel = libentry()(libtuner(
+    configs=runtime.get_tuned_config("addmm"),
+    key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["align32", "align32", "align32", "align32", "align32"],
+    warmup=5,
+    rep=10,
+    flagtune_op_name="addmm",
+)(_fixed_addmm_kernel))
+
+
 def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     assert broadcastable_to(
@@ -138,6 +141,7 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
     ), "Incompatible input shape"
     M, K = mat1.shape
     _, N = mat2.shape
+    variant = addmm_variant(mat1, mat2, bias, alpha, beta) if out is None else None
 
     # Preserve row- and column-contiguous matrices; materialize general views.
     if mat1.stride(0) > 1 and mat1.stride(1) > 1:
@@ -166,30 +170,24 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
         triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
+    args = (mat1, mat2, bias, out, alpha, beta, M, N, K, *mat1.stride(),
+            *mat2.stride(), bias_stride_m, bias_stride_n, *out.stride())
     with torch_device_fn.device(mat1.device):
-        addmm_kernel[grid](
-            mat1,
-            mat2,
-            bias,
-            out,
-            alpha,
-            beta,
-            M,
-            N,
-            K,
-            mat1.stride(0),
-            mat1.stride(1),
-            mat2.stride(0),
-            mat2.stride(1),
-            bias_stride_m,
-            bias_stride_n,
-            out.stride(0),
-            out.stride(1),
-            BIAS_IS_VECTOR=bias_is_vector,
-            BIAS_IS_SCALAR=bias_is_scalar,
-            HAS_K=K > 0,
-            IS_FP64=mat1.dtype == torch.float64,
-        )
+        if variant == "narrow":
+            logger.debug("GEMS ADDMM HYGON DEEPMD narrow")
+            narrow_addmm[(M//64,)](mat1, mat2, bias, out, K, num_warps=4)
+        elif variant == "fixed":
+            logger.debug("GEMS ADDMM HYGON DEEPMD fixed")
+            _fixed_addmm_kernel[(triton.cdiv(M, 128), 1)](
+                *args, BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=32,
+                BIAS_IS_VECTOR=True, BIAS_IS_SCALAR=False, HAS_K=True,
+                IS_FP64=False, num_warps=4, num_stages=1,
+            )
+        else:
+            addmm_kernel[grid](
+                *args, BIAS_IS_VECTOR=bias_is_vector, BIAS_IS_SCALAR=bias_is_scalar,
+                HAS_K=K > 0, IS_FP64=mat1.dtype == torch.float64,
+            )
     return out
 
 
