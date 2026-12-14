@@ -237,8 +237,10 @@ def _volume(shape):
 def _assert_index_in_bounds(index, upper_bound):
     if index.numel() == 0:
         return
-    # Single combined bool check; bypassed when caller sets FLAGGEMS_SKIP_INDEX_SYNC=1
-    if os.environ.get("FLAGGEMS_SKIP_INDEX_SYNC", "0") == "1":
+    # Bypass host sync during stream capture or when FLAGGEMS_SKIP_INDEX_SYNC=1
+    if os.environ.get("FLAGGEMS_SKIP_INDEX_SYNC", "0") == "1" or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
         return
     lower, upper = torch.ops.aten.aminmax.default.redispatch(
         _FALLBACK_KEYSET, index, dim=None, keepdim=False
@@ -557,9 +559,7 @@ def index_add(inp, dim, index, src, alpha=1):
         out = inp.clone()
         return _run_last_dim_path(out, normalized_dim, index.contiguous(), src, alpha)
 
-    assert ((0 <= index) * (index < inp.size(dim))).equal(
-        torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
-    ), "0 <= index < self.size(dim)"
+    _assert_index_in_bounds(index, inp.size(dim))
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.numel() == src.size(
         dim
@@ -619,9 +619,7 @@ def index_add_(inp, dim, index, src, alpha=1):
         _assert_index_in_bounds(index, inp.size(dim))
         return _run_last_dim_path(inp, normalized_dim, index.contiguous(), src, alpha)
 
-    assert ((0 <= index) * (index < inp.size(dim))).equal(
-        torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
-    ), "0 <= index < self.size(dim)"
+    _assert_index_in_bounds(index, inp.size(dim))
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.numel() == src.size(
         dim

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 from typing import Callable, Iterable
+from unittest.mock import patch
+from weakref import WeakKeyDictionary
 
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._python_dispatch import TorchDispatchMode, _len_torch_dispatch_stack
+
+try:
+    from torch._subclasses.fake_tensor import FakeTensor as _FakeTensor
+except Exception:
+    _FakeTensor = ()
 
 import flag_gems
 
@@ -132,6 +139,78 @@ def audit_aten_coverage(fn: Callable[[], object]) -> dict[str, object]:
     }
 
 
+class _CapturedGraphEntry:
+    """Captured HIP Graph with static input/output buffers for one tensor signature."""
+
+    def __init__(self, fn: Callable, args: tuple, stream: torch.cuda.Stream) -> None:
+        self.static_inputs = tuple(
+            a.detach().clone() if isinstance(a, torch.Tensor) else a for a in args
+        )
+        cur_stream = torch.cuda.current_stream()
+        stream.wait_stream(cur_stream)
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                self.static_outputs = fn(*self.static_inputs)
+        cur_stream.wait_stream(stream)
+        torch.cuda.synchronize()
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self.static_outputs = fn(*self.static_inputs)
+        torch.cuda.synchronize()
+
+    def replay(self, args: tuple):
+        for dst, src in zip(self.static_inputs, args):
+            if isinstance(dst, torch.Tensor):
+                dst.copy_(src)
+        self.graph.replay()
+        return self.static_outputs
+
+
+class _HipGraphDispatcher:
+    """Bounded multi-signature HIP Graph cache around ``exported_module``."""
+
+    def __init__(self, orig_fn: Callable, max_signatures: int = 8) -> None:
+        self.orig_fn = orig_fn
+        self.max_signatures = max(1, int(max_signatures))
+        self._cache: OrderedDict[tuple, _CapturedGraphEntry] = OrderedDict()
+        self._rejected: set[tuple] = set()
+        self._stream = torch.cuda.Stream()
+
+    @staticmethod
+    def _signature(args: tuple) -> tuple | None:
+        sig = []
+        for a in args:
+            if isinstance(a, torch.Tensor):
+                if not a.is_cuda or (_FakeTensor and isinstance(a, _FakeTensor)):
+                    return None
+                sig.append((tuple(a.shape), tuple(a.stride()), a.dtype, a.device))
+            else:
+                sig.append((type(a), a))
+        return tuple(sig)
+
+    def __call__(self, *args):
+        # Bypass replay when a TorchDispatchMode (e.g. ATen coverage audit) is active
+        if _len_torch_dispatch_stack() > 0:
+            return self.orig_fn(*args)
+        sig = self._signature(args)
+        if sig is None or sig in self._rejected:
+            return self.orig_fn(*args)
+        entry = self._cache.get(sig)
+        if entry is not None:
+            self._cache.move_to_end(sig)
+            return entry.replay(args)
+        try:
+            if len(self._cache) >= self.max_signatures:
+                self._cache.popitem(last=False)
+            entry = _CapturedGraphEntry(self.orig_fn, args, self._stream)
+            self._cache[sig] = entry
+            return entry.replay(args)
+        except Exception:
+            self._rejected.add(sig)
+            return self.orig_fn(*args)
+
+
 @contextmanager
 def dpa4c_eager_context(
     library_dir: str | Path,
@@ -139,6 +218,8 @@ def dpa4c_eager_context(
     exclude: Iterable[str] | None = None,
     enable_fusions: bool = True,
     enable_gpu_neighbor: bool = True,
+    enable_hip_graph: bool = True,
+    max_graph_signatures: int = 8,
     force_single_state: bool = True,
     skip_index_sync: bool = True,
     record: bool = False,
@@ -172,6 +253,33 @@ def dpa4c_eager_context(
                     path=str(log_path) if log_path is not None else None,
                 )
             )
+            if enable_hip_graph and torch.cuda.is_available():
+                from deepmd.pt_expt.infer.deep_eval import DeepEval
+
+                orig_eval_model_graph = DeepEval._eval_model_graph
+                dispatchers: WeakKeyDictionary[object, _HipGraphDispatcher] = (
+                    WeakKeyDictionary()
+                )
+
+                def _patched_eval_model_graph(de_self, *args, **kwargs):
+                    if getattr(de_self, "_is_pt2", False):
+                        return orig_eval_model_graph(de_self, *args, **kwargs)
+                    orig_mod = de_self.exported_module
+                    disp = dispatchers.get(de_self)
+                    if disp is None or disp.orig_fn is not orig_mod:
+                        disp = _HipGraphDispatcher(
+                            orig_mod, max_signatures=max_graph_signatures
+                        )
+                        dispatchers[de_self] = disp
+                    de_self.exported_module = disp
+                    try:
+                        return orig_eval_model_graph(de_self, *args, **kwargs)
+                    finally:
+                        de_self.exported_module = orig_mod
+
+                stack.enter_context(
+                    patch.object(DeepEval, "_eval_model_graph", _patched_eval_model_graph)
+                )
             yield
     finally:
         if prev_sync is None:
