@@ -91,6 +91,30 @@ def dpa4c_aggregate_moments(
     )
 
 
+def dpa4c_counting_sort_csr(
+    keys: torch.Tensor,
+    mask: torch.Tensor,
+    n_nodes: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """O(E) stable GPU counting-sort CSR replacing aten::sort + searchsorted."""
+    return torch.ops.flag_gems_deepmd.dpa4c_counting_sort_csr(keys, mask, int(n_nodes))
+
+
+def dpa4c_angular_basis(direction: torch.Tensor, lmax: int) -> torch.Tensor:
+    """Fused real Cartesian spherical harmonics (lmax <= 4) with closed-form backward."""
+    return torch.ops.flag_gems_deepmd.dpa4c_angular_basis(direction, int(lmax))
+
+
+def dpa4c_cutoff_envelope(distance: torch.Tensor, rcut: float) -> torch.Tensor:
+    """Fused C3 quintic cutoff envelope with closed-form polynomial backward."""
+    return torch.ops.flag_gems_deepmd.dpa4c_cutoff_envelope(distance, float(rcut))
+
+
+def dpa4c_packed_l2_to_stf(packed: torch.Tensor) -> torch.Tensor:
+    """Fused degree-2 packed-to-STF 3x3 conversion with closed-form backward."""
+    return torch.ops.flag_gems_deepmd.dpa4c_packed_l2_to_stf(packed)
+
+
 def dpa4c_neighbor_search(
     positions: torch.Tensor,
     cell: torch.Tensor | None,
@@ -147,12 +171,22 @@ def dpa4c_export_context(
     """Enable all FlagGems DPA4C-Plus operator fusions during ``dp --pt-expt freeze`` or eager runs."""
     from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
     from deepmd.dpmodel.descriptor.dpa4c import SwiGLUMLP
+    import deepmd.dpmodel.descriptor.dpa4c_nn.geometry as dpa4c_geometry
+    import deepmd.dpmodel.descriptor.dpa4c_nn.readout as dpa4c_readout
+    import deepmd.dpmodel.utils.neighbor_graph.builder as nbor_builder
+    import deepmd.dpmodel.utils.neighbor_graph.csr as nbor_csr
+    import deepmd.dpmodel.utils.neighbor_graph.from_ijs as nbor_from_ijs
+    from deepmd.pt_expt.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CPT
 
     register_dpa4c_ops(library_dir)
 
     orig_call_hidden = SwiGLUMLP.call_hidden
     orig_build_edge = DescrptDPA4CDP.build_edge_features
     orig_agg_moments = DescrptDPA4CDP.aggregate_moments
+    orig_build_edge_csr = nbor_csr.build_edge_csr
+    orig_build_angular_basis = DescrptDPA4CDP.build_angular_basis
+    orig_cutoff_envelope = DescrptDPA4CPT.evaluate_cutoff_envelope
+    orig_packed_l2_to_stf = dpa4c_geometry.packed_l2_to_stf
 
     def _patched_call_hidden(self, inputs):
         if (
@@ -315,11 +349,116 @@ def dpa4c_export_context(
             self, amplitude, basis, envelope, spin_payload, spin_onsite, dst, n_total
         )
 
+    def _patched_build_edge_csr(
+        edge_index, edge_vec, edge_mask, n_nodes, canonicalize=False
+    ):
+        if (
+            isinstance(edge_index, torch.Tensor)
+            and isinstance(edge_mask, torch.Tensor)
+            and edge_index.is_cuda
+            and edge_mask.is_cuda
+            and not (_FakeTensor and isinstance(edge_index, _FakeTensor))
+            and edge_index.dim() == 2
+            and edge_index.dtype in (torch.int32, torch.int64)
+            and isinstance(n_nodes, int)
+            and 0 <= n_nodes < 262144
+        ):
+            dst_order, dst_row_ptr = dpa4c_counting_sort_csr(
+                edge_index[1], edge_mask, n_nodes
+            )
+            if canonicalize:
+                edge_index = torch.index_select(edge_index, 1, dst_order)
+                edge_vec = torch.index_select(edge_vec, 0, dst_order)
+                edge_mask = torch.index_select(edge_mask, 0, dst_order)
+                dst_order = torch.arange(
+                    edge_index.shape[1],
+                    dtype=edge_index.dtype,
+                    device=edge_index.device,
+                )
+            src_order, src_row_ptr = dpa4c_counting_sort_csr(
+                edge_index[0], edge_mask, n_nodes
+            )
+            if verbose:
+                print(
+                    f"[FlagGems][HIT-5] flag_gems_deepmd::dpa4c_counting_sort_csr "
+                    f"E={edge_index.shape[1]} n_nodes={n_nodes}",
+                    flush=True,
+                )
+            return (
+                edge_index,
+                edge_vec,
+                edge_mask,
+                dst_order,
+                dst_row_ptr,
+                src_order,
+                src_row_ptr,
+            )
+        return orig_build_edge_csr(
+            edge_index, edge_vec, edge_mask, n_nodes, canonicalize=canonicalize
+        )
+
+    def _patched_build_angular_basis(self, direction):
+        if (
+            isinstance(direction, torch.Tensor)
+            and direction.is_cuda
+            and direction.dtype == torch.float32
+            and direction.ndim == 2
+            and direction.shape[1] == 3
+            and 0 <= int(self.lmax) <= 4
+        ):
+            if verbose:
+                print(
+                    f"[FlagGems][HIT-6] flag_gems_deepmd::dpa4c_angular_basis "
+                    f"dir={tuple(direction.shape)} lmax={self.lmax}",
+                    flush=True,
+                )
+            return dpa4c_angular_basis(direction, int(self.lmax))
+        return orig_build_angular_basis(self, direction)
+
+    def _patched_cutoff_envelope(self, distance):
+        if (
+            isinstance(distance, torch.Tensor)
+            and distance.is_cuda
+            and distance.dtype == torch.float32
+        ):
+            if verbose:
+                print(
+                    f"[FlagGems][HIT-7] flag_gems_deepmd::dpa4c_cutoff_envelope "
+                    f"dist={tuple(distance.shape)} rcut={self.rcut}",
+                    flush=True,
+                )
+            return dpa4c_cutoff_envelope(distance, float(self.rcut))
+        return orig_cutoff_envelope(self, distance)
+
+    def _patched_packed_l2_to_stf(packed):
+        if (
+            isinstance(packed, torch.Tensor)
+            and packed.is_cuda
+            and packed.dtype == torch.float32
+            and packed.ndim >= 1
+            and packed.shape[-1] == 5
+        ):
+            if verbose:
+                print(
+                    f"[FlagGems][HIT-8] flag_gems_deepmd::dpa4c_packed_l2_to_stf "
+                    f"packed={tuple(packed.shape)}",
+                    flush=True,
+                )
+            return dpa4c_packed_l2_to_stf(packed)
+        return orig_packed_l2_to_stf(packed)
+
     with (
         dpa4c_pair_table_folding(force_single_state=force_single_state),
         patch.object(SwiGLUMLP, "call_hidden", _patched_call_hidden),
         patch.object(DescrptDPA4CDP, "build_edge_features", _patched_build_edge_features),
         patch.object(DescrptDPA4CDP, "aggregate_moments", _patched_aggregate_moments),
+        patch.object(nbor_csr, "build_edge_csr", _patched_build_edge_csr),
+        patch.object(nbor_from_ijs, "build_edge_csr", _patched_build_edge_csr),
+        patch.object(nbor_builder, "build_edge_csr", _patched_build_edge_csr),
+        patch.object(DescrptDPA4CDP, "build_angular_basis", _patched_build_angular_basis),
+        patch.object(DescrptDPA4CPT, "evaluate_cutoff_envelope", _patched_cutoff_envelope),
+        patch.object(dpa4c_geometry, "packed_l2_to_stf", _patched_packed_l2_to_stf),
+        patch.object(dpa4c_readout, "packed_l2_to_stf", _patched_packed_l2_to_stf),
     ):
         yield
 

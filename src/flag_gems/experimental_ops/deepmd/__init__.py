@@ -7,10 +7,14 @@ import torch
 from .concat_first import apply as concat_first
 from .dpa4c import (
     dpa4c_aggregate_moments,
+    dpa4c_angular_basis,
+    dpa4c_counting_sort_csr,
+    dpa4c_cutoff_envelope,
     dpa4c_edge_film_mode_env,
     dpa4c_export_context,
     dpa4c_inference_context,
     dpa4c_neighbor_search,
+    dpa4c_packed_l2_to_stf,
     dpa4c_radial_swiglu,
     register_dpa4c_ops,
 )
@@ -59,6 +63,10 @@ __all__ = [
     "dpa4c_radial_swiglu",
     "dpa4c_edge_film_mode_env",
     "dpa4c_aggregate_moments",
+    "dpa4c_counting_sort_csr",
+    "dpa4c_angular_basis",
+    "dpa4c_cutoff_envelope",
+    "dpa4c_packed_l2_to_stf",
     "dpa4c_neighbor_search",
     "dpa4c_pair_table_folding",
     "dpa4c_eager_context",

@@ -124,21 +124,26 @@ Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this
 - `runtime/backend/_hygon/ops/mul.py` & `ops/add.py`: `mul_1d_contig_kernel` and `add_1d_contig_kernel`.
 - `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: `(64, 64, 32)` tile config for `(359426, 688) x (688, 768)` and `other=0.0` peel/mask guards.
 - `runtime/backend/_hygon/__init__.py`: `CUSTOMIZED_UNUSED_OPS = ("concat", "concatenate")` so autograd flows through `aten::cat`.
+- `dpa4c_ops.hip` Plan 2 Eager submodule fusions (`flag_gems_deepmd::*`):
+  - `dpa4c_counting_sort_csr`: deterministic $O(E)$ GPU counting-sort + 3-kernel exclusive scan + bin stabilization replacing `aten::sort(stable=True)` + `searchsorted` in `build_edge_csr`.
+  - `dpa4c_angular_basis`: fused real Cartesian spherical harmonics (`lmax <= 4`) with closed-form backward.
+  - `dpa4c_cutoff_envelope`: fused $C^3$ quintic cutoff envelope and exact derivative.
+  - `dpa4c_packed_l2_to_stf`: fused degree-2 packed-to-STF `3x3` conversion and backward.
 
 ### Verified 5-Scale Dynamic Results (AlMgCu Strict FP32 on BW1101)
 
 Standalone 6,912-atom `(6,6,6)` profile (`phase3_bench.py`, isolated fresh process):
-- Native Eager `.pt` (GPU neighbor): `145.97 ms` median, `11.82 GiB` peak VRAM
-- Full FlagGems Eager (`Excl div + DPA4C`): `104.73 ms` median (`1.39x`), `3.40 GiB` peak VRAM (`3.48x` less), Pure ATen coverage `739/780 = 94.74%`, `Self CUDA = 50.76 ms`
+- Native Eager `.pt` (GPU neighbor): `146.79 ms` median, `11.82 GiB` peak VRAM
+- Full FlagGems Eager (`Excl div + DPA4C` + Plan 2 fusions): `62.89 ms` median (`min 62.24 ms`, **`2.33x`** vs BW1101 native GPU-nbor `.pt`), `3.31 GiB` peak VRAM (**`3.57x`** less), Pure ATen coverage `442/480 = 92.08%` (`456/494 = 92.31%` incl. custom ops), `Self CUDA = 35.10 ms`
 
 Sequential 5-scale dynamic sweep (`phase4_5scale.py`, `exclude=DEFAULT_EAGER_EXCLUDE`):
 
-| Supercell | Atoms | Native GPU-nbor `.pt` (ms) | Phase 2 Base FlagGems (ms) | Phase 3 Full FlagGems (ms) | Pure ATen Cov | Force `rel_l2` | Virial `rel_l2` |
+| Supercell | Atoms | Native GPU-nbor `.pt` (ms) | Phase 2 Base FlagGems (ms) | Full FlagGems + Plan 2 Fusions (ms) | Pure ATen Cov | Force `rel_l2` | Virial `rel_l2` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `(4, 4, 4)` | 2,048 | 52.82 | 108.18 | 98.42 | 94.74% (`739/780`) | `7.45e-06` | `4.47e-07` |
-| `(8, 4, 4)` | 4,096 | 95.00 | 136.19 | 99.58 | 94.74% (`739/780`) | `7.48e-06` | `4.91e-07` |
-| `(8, 5, 4)` | 5,120 | 125.02 | 190.49 | 104.34 | 94.74% (`739/780`) | `7.50e-06` | `5.02e-07` |
-| `(6, 6, 6)` | 6,912 | 163.08 | 152.68 | 100.72 | 94.74% (`739/780`) | `7.35e-06` | `4.49e-07` |
-| `(8, 8, 4)` | 8,192 | 181.74 | 169.47 | 105.22 | 94.74% (`739/780`) | `7.44e-06` | `4.45e-07` |
+| `(4, 4, 4)` | 2,048 | 40.43 | 103.15 | **54.60** | 92.08% (`442/480`) | `7.46e-06` | `4.02e-07` |
+| `(8, 4, 4)` | 4,096 | 78.04 | 119.97 | **56.18** | 92.08% (`442/480`) | `7.47e-06` | `5.18e-07` |
+| `(8, 5, 4)` | 5,120 | 98.33 | 136.22 | **58.87** | 92.08% (`442/480`) | `7.53e-06` | `4.67e-07` |
+| `(6, 6, 6)` | 6,912 | 146.16 | 156.74 | **61.56** | 92.08% (`442/480`) | `7.37e-06` | `4.29e-07` |
+| `(8, 8, 4)` | 8,192 | 181.69 | 169.79 | **64.74** | 92.08% (`442/480`) | `7.45e-06` | `4.27e-07` |
 
-6,912-atom sweep MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU `11.83%`, Actual Folded MFU `2.93%`.
+6,912-atom sweep MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU **`19.35%`**, Actual Folded MFU **`4.79%`**.

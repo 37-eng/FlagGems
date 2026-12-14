@@ -1082,6 +1082,892 @@ std::tuple<at::Tensor, at::Tensor> aggregate_moments_autograd(
   return {res[0], res[1]};
 }
 
+// ================= 4. COUNTING-SORT CSR (EXACT STABLE EDGE SORT) =================
+
+template <typename idx_t>
+__global__ void csr_count_kernel(
+    const idx_t* __restrict__ keys,
+    const bool* __restrict__ mask,
+    int32_t* __restrict__ counts,
+    int64_t E,
+    int64_t n_nodes
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+  int64_t k = mask[e] ? static_cast<int64_t>(keys[e]) : n_nodes;
+  if (k < 0) k = 0;
+  else if (k > n_nodes) k = n_nodes;
+  atomicAdd(&counts[k], 1);
+}
+
+__global__ void csr_block_scan_kernel(
+    const int32_t* __restrict__ counts,
+    int64_t* __restrict__ row_ptr_full,
+    int64_t* __restrict__ block_sums,
+    int64_t M
+) {
+  __shared__ int64_t s[2][256];
+  int tid = threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + tid;
+  int64_t val = (idx < M) ? static_cast<int64_t>(counts[idx]) : 0;
+  s[0][tid] = val;
+  __syncthreads();
+
+  int cur = 0;
+  for (int offset = 1; offset < 256; offset <<= 1) {
+    int nxt = 1 - cur;
+    int64_t v = s[cur][tid];
+    if (tid >= offset) v += s[cur][tid - offset];
+    s[nxt][tid] = v;
+    __syncthreads();
+    cur = nxt;
+  }
+  int64_t incl = s[cur][tid];
+  if (idx < M) {
+    row_ptr_full[idx] = incl - val;  // local exclusive
+  }
+  if (tid == 255) {
+    block_sums[blockIdx.x] = incl;
+  }
+}
+
+__global__ __launch_bounds__(1024) void csr_scan_block_sums_kernel(
+    int64_t* __restrict__ block_sums,
+    int nblk
+) {
+  __shared__ int64_t s[2][1024];
+  int tid = threadIdx.x;
+  int64_t val = (tid < nblk) ? block_sums[tid] : 0;
+  s[0][tid] = val;
+  __syncthreads();
+
+  int cur = 0;
+  for (int offset = 1; offset < 1024; offset <<= 1) {
+    int nxt = 1 - cur;
+    int64_t v = s[cur][tid];
+    if (tid >= offset) v += s[cur][tid - offset];
+    s[nxt][tid] = v;
+    __syncthreads();
+    cur = nxt;
+  }
+  if (tid < nblk) {
+    block_sums[tid] = s[cur][tid] - val;  // exclusive block offset
+  }
+}
+
+__global__ void csr_add_offsets_kernel(
+    const int32_t* __restrict__ counts,
+    const int64_t* __restrict__ block_offsets,
+    int64_t* __restrict__ row_ptr_full,
+    int32_t* __restrict__ cursor,
+    int64_t M
+) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= M) return;
+  int64_t ex = row_ptr_full[idx] + block_offsets[blockIdx.x];
+  row_ptr_full[idx] = ex;
+  cursor[idx] = static_cast<int32_t>(ex);
+  if (idx == M - 1) {
+    row_ptr_full[M] = ex + static_cast<int64_t>(counts[M - 1]);
+  }
+}
+
+template <typename idx_t>
+__global__ void csr_scatter_kernel(
+    const idx_t* __restrict__ keys,
+    const bool* __restrict__ mask,
+    int32_t* __restrict__ cursor,
+    idx_t* __restrict__ order,
+    int64_t E,
+    int64_t n_nodes
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+  int64_t k = mask[e] ? static_cast<int64_t>(keys[e]) : n_nodes;
+  if (k < 0) k = 0;
+  else if (k > n_nodes) k = n_nodes;
+  int pos = atomicAdd(&cursor[k], 1);
+  order[pos] = static_cast<idx_t>(e);
+}
+
+template <typename idx_t>
+__device__ __forceinline__ void shell_sort_range(idx_t* __restrict__ arr, int64_t start, int64_t end) {
+  int64_t len = end - start;
+  if (len <= 1) return;
+  static constexpr int64_t kCiura[8] = {1, 4, 10, 23, 57, 132, 301, 701};
+  if (len <= 16) {
+    for (int64_t i = start + 1; i < end; ++i) {
+      idx_t v = arr[i];
+      int64_t j = i - 1;
+      while (j >= start && arr[j] > v) {
+        arr[j + 1] = arr[j];
+        --j;
+      }
+      arr[j + 1] = v;
+    }
+    return;
+  }
+  int64_t gaps[24];
+  int ng = 0;
+  for (int i = 0; i < 8; ++i) {
+    if (kCiura[i] < len) gaps[ng++] = kCiura[i];
+  }
+  while (ng > 0 && gaps[ng - 1] * 2 < len && ng < 24) {
+    int64_t next_gap = (gaps[ng - 1] * 9) / 4;
+    if (next_gap >= len) break;
+    gaps[ng++] = next_gap;
+  }
+  for (int g = ng - 1; g >= 0; --g) {
+    int64_t gap = gaps[g];
+    for (int64_t i = start + gap; i < end; ++i) {
+      idx_t v = arr[i];
+      int64_t j = i;
+      while (j >= start + gap && arr[j - gap] > v) {
+        arr[j] = arr[j - gap];
+        j -= gap;
+      }
+      arr[j] = v;
+    }
+  }
+}
+
+template <typename idx_t>
+__global__ void csr_stabilize_rows_kernel(
+    const int64_t* __restrict__ row_ptr_full,
+    idx_t* __restrict__ order,
+    int64_t n_nodes
+) {
+  int64_t v = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v >= n_nodes) return;  // real nodes only; bin n_nodes handled in parallel below
+  int64_t start = row_ptr_full[v];
+  int64_t end = row_ptr_full[v + 1];
+  shell_sort_range(order, start, end);
+}
+
+template <typename idx_t>
+__global__ void csr_stabilize_tail_kernel(
+    const int64_t* __restrict__ row_ptr_full,
+    idx_t* __restrict__ order,
+    idx_t* __restrict__ temp,
+    int64_t n_nodes,
+    int64_t E
+) {
+  // Single 64-thread block deterministic stable 4-bit radix sort for the tail bin (n_nodes).
+  int64_t start = row_ptr_full[n_nodes];
+  int64_t end = row_ptr_full[n_nodes + 1];
+  int64_t len = end - start;
+  int tid = threadIdx.x;  // 0..63
+  if (len <= 1) return;
+  if (len <= 512) {
+    if (tid == 0) shell_sort_range(order, start, end);
+    return;
+  }
+
+  int npasses = 0;
+  uint64_t span = static_cast<uint64_t>(E > 1 ? E - 1 : 1);
+  while (span > 0 && npasses < 8) {
+    span >>= 4;
+    npasses += 1;
+  }
+  if (npasses < 2) npasses = 2;
+  if (npasses & 1) npasses += 1;  // even passes land back in `order`
+
+  __shared__ int32_t s_counts[16 * 64];
+  __shared__ int32_t s_bucket_tot[16];
+
+  int64_t s_i = start + (len * tid) / 64;
+  int64_t e_i = start + (len * (tid + 1)) / 64;
+
+  idx_t* src = order;
+  idx_t* dst = temp;
+  for (int pass = 0; pass < npasses; ++pass) {
+    int shift = pass * 4;
+    int32_t loc[16];
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) loc[b] = 0;
+
+    for (int64_t p = s_i; p < e_i; ++p) {
+      int b = static_cast<int>((static_cast<uint64_t>(src[p]) >> shift) & 0xFULL);
+      loc[b] += 1;
+    }
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) {
+      s_counts[b * 64 + tid] = loc[b];
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+      int b = tid;
+      int32_t sum = 0;
+      for (int t = 0; t < 64; ++t) {
+        int32_t c = s_counts[b * 64 + t];
+        s_counts[b * 64 + t] = sum;
+        sum += c;
+      }
+      s_bucket_tot[b] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      int32_t run = 0;
+      for (int b = 0; b < 16; ++b) {
+        int32_t tot = s_bucket_tot[b];
+        s_bucket_tot[b] = run;
+        run += tot;
+      }
+    }
+    __syncthreads();
+
+    int64_t loc_pos[16];
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) {
+      loc_pos[b] = start + s_bucket_tot[b] + s_counts[b * 64 + tid];
+    }
+    for (int64_t p = s_i; p < e_i; ++p) {
+      idx_t val = src[p];
+      int b = static_cast<int>((static_cast<uint64_t>(val) >> shift) & 0xFULL);
+      dst[loc_pos[b]++] = val;
+    }
+    __syncthreads();
+    idx_t* tmp_ptr = src;
+    src = dst;
+    dst = tmp_ptr;
+  }
+}
+
+std::tuple<at::Tensor, at::Tensor> counting_sort_csr_cuda(
+    const at::Tensor& keys,
+    const at::Tensor& mask,
+    int64_t n_nodes
+) {
+  TORCH_CHECK(keys.is_cuda() && mask.is_cuda(), "dpa4c_counting_sort_csr inputs must be CUDA tensors");
+  TORCH_CHECK(keys.dim() == 1 && mask.dim() == 1 && keys.numel() == mask.numel(),
+              "dpa4c_counting_sort_csr expects matching 1D keys and mask");
+  TORCH_CHECK(n_nodes >= 0 && n_nodes < 262144, "Unsupported n_nodes=", n_nodes);
+  auto kc = keys.contiguous();
+  auto mc = mask.to(at::kBool).contiguous();
+  int64_t E = kc.numel();
+
+  auto order = at::empty({E}, kc.options());
+  if (E == 0) {
+    auto row_ptr = at::zeros({n_nodes + 1}, kc.options().dtype(at::kLong));
+    return {order, row_ptr};
+  }
+
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  int64_t M = n_nodes + 1;
+  auto counts = at::empty({M}, kc.options().dtype(at::kInt));
+  TORCH_CHECK(hipMemsetAsync(counts.data_ptr<int32_t>(), 0, M * sizeof(int32_t), stream) == hipSuccess,
+              "hipMemsetAsync counts failed");
+
+  int nblk_e = static_cast<int>((E + 255) / 256);
+  int nblk_m = static_cast<int>((M + 255) / 256);
+  auto row_ptr_full = at::empty({M + 1}, kc.options().dtype(at::kLong));
+  auto block_sums = at::empty({nblk_m}, kc.options().dtype(at::kLong));
+  auto cursor = at::empty({M}, kc.options().dtype(at::kInt));
+  auto temp = at::empty({E}, kc.options());
+
+  AT_DISPATCH_INTEGRAL_TYPES(kc.scalar_type(), "counting_sort_csr_cuda", [&] {
+    hipLaunchKernelGGL(
+        csr_count_kernel<scalar_t>, dim3(nblk_e), dim3(256), 0, stream,
+        kc.data_ptr<scalar_t>(), mc.data_ptr<bool>(), counts.data_ptr<int32_t>(), E, n_nodes);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "csr_count_kernel failed");
+
+    hipLaunchKernelGGL(
+        csr_block_scan_kernel, dim3(nblk_m), dim3(256), 0, stream,
+        counts.data_ptr<int32_t>(), row_ptr_full.data_ptr<int64_t>(), block_sums.data_ptr<int64_t>(), M);
+    hipLaunchKernelGGL(
+        csr_scan_block_sums_kernel, dim3(1), dim3(1024), 0, stream,
+        block_sums.data_ptr<int64_t>(), nblk_m);
+    hipLaunchKernelGGL(
+        csr_add_offsets_kernel, dim3(nblk_m), dim3(256), 0, stream,
+        counts.data_ptr<int32_t>(), block_sums.data_ptr<int64_t>(),
+        row_ptr_full.data_ptr<int64_t>(), cursor.data_ptr<int32_t>(), M);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "csr scan kernels failed");
+
+    hipLaunchKernelGGL(
+        csr_scatter_kernel<scalar_t>, dim3(nblk_e), dim3(256), 0, stream,
+        kc.data_ptr<scalar_t>(), mc.data_ptr<bool>(), cursor.data_ptr<int32_t>(),
+        order.data_ptr<scalar_t>(), E, n_nodes);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "csr_scatter_kernel failed");
+
+    if (n_nodes > 0) {
+      int nblk_v = static_cast<int>((n_nodes + 255) / 256);
+      hipLaunchKernelGGL(
+          csr_stabilize_rows_kernel<scalar_t>, dim3(nblk_v), dim3(256), 0, stream,
+          row_ptr_full.data_ptr<int64_t>(), order.data_ptr<scalar_t>(), n_nodes);
+    }
+    hipLaunchKernelGGL(
+        csr_stabilize_tail_kernel<scalar_t>, dim3(1), dim3(64), 0, stream,
+        row_ptr_full.data_ptr<int64_t>(), order.data_ptr<scalar_t>(), temp.data_ptr<scalar_t>(), n_nodes, E);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "csr_stabilize kernels failed");
+  });
+
+  return {order, row_ptr_full.narrow(0, 0, n_nodes + 1)};
+}
+
+std::tuple<at::Tensor, at::Tensor> counting_sort_csr_cpu(
+    const at::Tensor& keys,
+    const at::Tensor& mask,
+    int64_t n_nodes
+) {
+  auto pad = at::scalar_tensor(n_nodes, keys.options());
+  auto eff = at::where(mask, keys, pad);
+  auto order = std::get<1>(at::sort(eff, /*stable=*/true, /*dim=*/0, /*descending=*/false)).to(keys.scalar_type());
+  auto ordered = eff.index_select(0, order);
+  auto bounds = at::arange(n_nodes + 1, keys.options());
+  auto row_ptr = at::searchsorted(ordered, bounds, /*out_int32=*/false, /*right=*/false).to(at::kLong);
+  return {order, row_ptr};
+}
+
+std::tuple<at::Tensor, at::Tensor> counting_sort_csr_meta(
+    const at::Tensor& keys,
+    const at::Tensor& mask,
+    c10::SymInt n_nodes
+) {
+  return {
+      at::empty_like(keys),
+      at::empty_symint({n_nodes + 1}, keys.options().dtype(at::kLong)),
+  };
+}
+
+// ================= 5. FUSED REAL CARTESIAN ANGULAR BASIS (FWD + BWD) =================
+
+__global__ void angular_basis_fwd_kernel(
+    const float* __restrict__ dir_ptr,  // [E, 3]
+    float* __restrict__ out_ptr,        // [E, K]
+    int64_t E,
+    int lmax
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+
+  const float* d = dir_ptr + e * 3;
+  int K = (lmax + 1) * (lmax + 1);
+  float* o = out_ptr + e * K;
+
+  float x = d[0], y = d[1], z = d[2];
+  float r2 = x * x + y * y + z * z;
+  o[0] = 1.0f;
+  if (lmax >= 1) {
+    o[1] = x;
+    o[2] = y;
+    o[3] = z;
+  }
+  if (lmax >= 2) {
+    constexpr float c3 = 1.7320508075688772935f;   // sqrt(3)
+    o[4] = c3 * x * y;
+    o[5] = c3 * y * z;
+    o[6] = 0.5f * (3.0f * z * z - r2);
+    o[7] = c3 * x * z;
+    o[8] = 0.5f * c3 * (x * x - y * y);
+  }
+  if (lmax >= 3) {
+    constexpr float c58 = 0.7905694150420948330f;  // sqrt(5/8)
+    constexpr float c15 = 3.8729833462074168852f;  // sqrt(15)
+    constexpr float c38 = 0.6123724356957945245f;  // sqrt(3/8)
+    float xx = x * x, yy = y * y, zz = z * z;
+    o[9] = c58 * y * (3.0f * xx - yy);
+    o[10] = c15 * x * y * z;
+    o[11] = c38 * y * (5.0f * zz - r2);
+    o[12] = 0.5f * z * (5.0f * zz - 3.0f * r2);
+    o[13] = c38 * x * (5.0f * zz - r2);
+    o[14] = 0.5f * c15 * z * (xx - yy);
+    o[15] = c58 * x * (xx - 3.0f * yy);
+  }
+  if (lmax >= 4) {
+    constexpr float c35 = 5.9160797830996160426f;  // sqrt(35)
+    constexpr float c70 = 8.3666002653407554798f;  // sqrt(70)
+    constexpr float c5 = 2.2360679774997896964f;   // sqrt(5)
+    constexpr float c10 = 3.1622776601683793320f;  // sqrt(10)
+    float xx = x * x, yy = y * y, zz = z * z;
+    float u = xx - yy;
+    o[16] = 0.5f * c35 * x * y * u;
+    o[17] = 0.25f * c70 * y * z * (3.0f * xx - yy);
+    o[18] = 0.5f * c5 * x * y * (7.0f * zz - r2);
+    o[19] = 0.25f * c10 * y * z * (7.0f * zz - 3.0f * r2);
+    o[20] = 0.125f * (35.0f * zz * zz - 30.0f * zz * r2 + 3.0f * r2 * r2);
+    o[21] = 0.25f * c10 * x * z * (7.0f * zz - 3.0f * r2);
+    o[22] = 0.25f * c5 * u * (7.0f * zz - r2);
+    o[23] = 0.25f * c70 * x * z * (xx - 3.0f * yy);
+    o[24] = 0.125f * c35 * (xx * xx - 6.0f * xx * yy + yy * yy);
+  }
+}
+
+__global__ void angular_basis_bwd_kernel(
+    const float* __restrict__ grad_out,  // [E, K]
+    const float* __restrict__ dir_ptr,   // [E, 3]
+    float* __restrict__ grad_dir,        // [E, 3]
+    int64_t E,
+    int lmax
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= E) return;
+
+  const float* d = dir_ptr + e * 3;
+  int K = (lmax + 1) * (lmax + 1);
+  const float* g = grad_out + e * K;
+
+  float x = d[0], y = d[1], z = d[2];
+  float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+
+  if (lmax >= 1) {
+    gx += g[1];
+    gy += g[2];
+    gz += g[3];
+  }
+  if (lmax >= 2) {
+    constexpr float c3 = 1.7320508075688772935f;
+    float g4 = g[4], g5 = g[5], g6 = g[6], g7 = g[7], g8 = g[8];
+    gx += g4 * (c3 * y) - g6 * x + g7 * (c3 * z) + g8 * (c3 * x);
+    gy += g4 * (c3 * x) + g5 * (c3 * z) - g6 * y - g8 * (c3 * y);
+    gz += g5 * (c3 * y) + g6 * (2.0f * z) + g7 * (c3 * x);
+  }
+  if (lmax >= 3) {
+    constexpr float c58 = 0.7905694150420948330f;
+    constexpr float c15 = 3.8729833462074168852f;
+    constexpr float c38 = 0.6123724356957945245f;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float g9 = g[9], g10 = g[10], g11 = g[11], g12 = g[12], g13 = g[13], g14 = g[14], g15 = g[15];
+    gx += g9 * (6.0f * c58 * x * y)
+        + g10 * (c15 * y * z)
+        - g11 * (2.0f * c38 * x * y)
+        - g12 * (3.0f * x * z)
+        + g13 * (c38 * (4.0f * zz - 3.0f * xx - yy))
+        + g14 * (c15 * x * z)
+        + g15 * (3.0f * c58 * (xx - yy));
+    gy += g9 * (3.0f * c58 * (xx - yy))
+        + g10 * (c15 * x * z)
+        + g11 * (c38 * (4.0f * zz - xx - 3.0f * yy))
+        - g12 * (3.0f * y * z)
+        - g13 * (2.0f * c38 * x * y)
+        - g14 * (c15 * y * z)
+        - g15 * (6.0f * c58 * x * y);
+    gz += g10 * (c15 * x * y)
+        + g11 * (8.0f * c38 * y * z)
+        + g12 * (3.0f * zz - 1.5f * (xx + yy))
+        + g13 * (8.0f * c38 * x * z)
+        + g14 * (0.5f * c15 * (xx - yy));
+  }
+  if (lmax >= 4) {
+    constexpr float c35 = 5.9160797830996160426f;
+    constexpr float c70 = 8.3666002653407554798f;
+    constexpr float c5 = 2.2360679774997896964f;
+    constexpr float c10 = 3.1622776601683793320f;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float r2 = xx + yy + zz;
+    float g16 = g[16], g17 = g[17], g18 = g[18], g19 = g[19], g20 = g[20];
+    float g21 = g[21], g22 = g[22], g23 = g[23], g24 = g[24];
+    gx += g16 * (0.5f * c35 * y * (3.0f * xx - yy))
+        + g17 * (1.5f * c70 * x * y * z)
+        + g18 * (0.5f * c5 * y * (6.0f * zz - 3.0f * xx - yy))
+        - g19 * (1.5f * c10 * x * y * z)
+        + g20 * (1.5f * x * (r2 - 5.0f * zz))
+        + g21 * (0.25f * c10 * z * (4.0f * zz - 9.0f * xx - 3.0f * yy))
+        + g22 * (c5 * x * (3.0f * zz - xx))
+        + g23 * (0.75f * c70 * z * (xx - yy))
+        + g24 * (0.5f * c35 * x * (xx - 3.0f * yy));
+    gy += g16 * (0.5f * c35 * x * (xx - 3.0f * yy))
+        + g17 * (0.75f * c70 * z * (xx - yy))
+        + g18 * (0.5f * c5 * x * (6.0f * zz - xx - 3.0f * yy))
+        + g19 * (0.25f * c10 * z * (4.0f * zz - 3.0f * xx - 9.0f * yy))
+        + g20 * (1.5f * y * (r2 - 5.0f * zz))
+        - g21 * (1.5f * c10 * x * y * z)
+        + g22 * (c5 * y * (yy - 3.0f * zz))
+        - g23 * (1.5f * c70 * x * y * z)
+        + g24 * (0.5f * c35 * y * (yy - 3.0f * xx));
+    gz += g17 * (0.25f * c70 * y * (3.0f * xx - yy))
+        + g18 * (6.0f * c5 * x * y * z)
+        + g19 * (0.75f * c10 * y * (4.0f * zz - xx - yy))
+        + g20 * (10.0f * zz * z - 6.0f * z * r2)
+        + g21 * (0.75f * c10 * x * (4.0f * zz - xx - yy))
+        + g22 * (3.0f * c5 * z * (xx - yy))
+        + g23 * (0.25f * c70 * x * (xx - 3.0f * yy));
+  }
+
+  float* gd = grad_dir + e * 3;
+  gd[0] = gx;
+  gd[1] = gy;
+  gd[2] = gz;
+}
+
+at::Tensor angular_basis_fwd_cuda(const at::Tensor& direction, int64_t lmax) {
+  TORCH_CHECK(direction.is_cuda() && direction.scalar_type() == at::kFloat,
+              "dpa4c_angular_basis expects CUDA float32 direction");
+  TORCH_CHECK(direction.dim() == 2 && direction.size(1) == 3, "direction must be [E, 3]");
+  TORCH_CHECK(lmax >= 0 && lmax <= 4, "lmax must be in [0, 4], got ", lmax);
+  auto dc = direction.contiguous();
+  int64_t E = dc.size(0);
+  int64_t K = (lmax + 1) * (lmax + 1);
+  auto out = at::empty({E, K}, dc.options());
+  if (E == 0) return out;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((E + 255) / 256));
+  hipLaunchKernelGGL(angular_basis_fwd_kernel, grid, dim3(256), 0, stream,
+                     dc.data_ptr<float>(), out.data_ptr<float>(), E, static_cast<int>(lmax));
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "angular_basis_fwd_kernel failed");
+  return out;
+}
+
+at::Tensor angular_basis_bwd_cuda(const at::Tensor& grad_out, const at::Tensor& direction, int64_t lmax) {
+  auto gc = grad_out.contiguous();
+  auto dc = direction.contiguous();
+  int64_t E = dc.size(0);
+  auto grad_dir = at::empty({E, 3}, dc.options());
+  if (E == 0) return grad_dir;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((E + 255) / 256));
+  hipLaunchKernelGGL(angular_basis_bwd_kernel, grid, dim3(256), 0, stream,
+                     gc.data_ptr<float>(), dc.data_ptr<float>(), grad_dir.data_ptr<float>(),
+                     E, static_cast<int>(lmax));
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "angular_basis_bwd_kernel failed");
+  return grad_dir;
+}
+
+at::Tensor angular_basis_cpu_eval(const at::Tensor& direction, int64_t lmax) {
+  auto x = direction.select(1, 0), y = direction.select(1, 1), z = direction.select(1, 2);
+  auto r2 = x * x + y * y + z * z;
+  std::vector<at::Tensor> blocks = {at::ones_like(x).unsqueeze(-1)};
+  if (lmax >= 1) blocks.push_back(at::stack({x, y, z}, -1));
+  if (lmax >= 2) {
+    double c3 = std::sqrt(3.0);
+    blocks.push_back(at::stack({
+        c3 * x * y, c3 * y * z, 0.5 * (3.0 * z * z - r2), c3 * x * z, 0.5 * c3 * (x * x - y * y)
+    }, -1));
+  }
+  if (lmax >= 3) {
+    double c58 = std::sqrt(5.0 / 8.0), c15 = std::sqrt(15.0), c38 = std::sqrt(3.0 / 8.0);
+    blocks.push_back(at::stack({
+        c58 * y * (3.0 * x * x - y * y), c15 * x * y * z, c38 * y * (5.0 * z * z - r2),
+        0.5 * z * (5.0 * z * z - 3.0 * r2), c38 * x * (5.0 * z * z - r2),
+        0.5 * c15 * z * (x * x - y * y), c58 * x * (x * x - 3.0f * y * y)
+    }, -1));
+  }
+  if (lmax >= 4) {
+    double c35 = std::sqrt(35.0), c70 = std::sqrt(70.0), c5 = std::sqrt(5.0), c10 = std::sqrt(10.0);
+    auto zz = z * z, u = x * x - y * y;
+    blocks.push_back(at::stack({
+        0.5 * c35 * x * y * u, 0.25 * c70 * y * z * (3.0 * x * x - y * y),
+        0.5 * c5 * x * y * (7.0 * zz - r2), 0.25 * c10 * y * z * (7.0 * zz - 3.0 * r2),
+        0.125 * (35.0 * zz * zz - 30.0 * zz * r2 + 3.0 * r2 * r2),
+        0.25 * c10 * x * z * (7.0 * zz - 3.0 * r2), 0.25 * c5 * u * (7.0 * zz - r2),
+        0.25 * c70 * x * z * (x * x - 3.0 * y * y),
+        0.125 * c35 * (x * x * x * x - 6.0 * x * x * y * y + y * y * y * y)
+    }, -1));
+  }
+  return at::cat(blocks, -1);
+}
+
+at::Tensor angular_basis_fwd_cpu(const at::Tensor& direction, int64_t lmax) {
+  return angular_basis_cpu_eval(direction, lmax);
+}
+
+at::Tensor angular_basis_bwd_cpu(const at::Tensor& grad_out, const at::Tensor& direction, int64_t lmax) {
+  auto d = direction.detach().requires_grad_(true);
+  auto out = angular_basis_cpu_eval(d, lmax);
+  out.backward(grad_out);
+  return d.grad();
+}
+
+at::Tensor angular_basis_fwd_meta(const at::Tensor& direction, int64_t lmax) {
+  return at::empty_symint({direction.sym_size(0), c10::SymInt((lmax + 1) * (lmax + 1))}, direction.options());
+}
+
+at::Tensor angular_basis_bwd_meta(const at::Tensor& grad_out, const at::Tensor& direction, int64_t lmax) {
+  return at::empty_symint({direction.sym_size(0), c10::SymInt(3)}, direction.options());
+}
+
+class AngularBasisFunction : public torch::autograd::Function<AngularBasisFunction> {
+ public:
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx, const at::Tensor& direction, int64_t lmax) {
+    ctx->saved_data["lmax"] = lmax;
+    ctx->save_for_backward({direction});
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_angular_basis_fwd_impl", "")
+        .typed<at::Tensor(const at::Tensor&, int64_t)>();
+    return op.call(direction, lmax);
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grad_outputs) {
+    auto s = ctx->get_saved_variables();
+    int64_t lmax = ctx->saved_data["lmax"].toInt();
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_angular_basis_bwd", "")
+        .typed<at::Tensor(const at::Tensor&, const at::Tensor&, int64_t)>();
+    return {op.call(grad_outputs[0], s[0], lmax), at::Tensor()};
+  }
+};
+
+at::Tensor angular_basis_autograd(const at::Tensor& direction, int64_t lmax) {
+  return AngularBasisFunction::apply(direction, lmax);
+}
+
+// ================= 6. FUSED C3 CUTOFF ENVELOPE (FWD + BWD) =================
+
+__global__ void cutoff_envelope_fwd_kernel(
+    const float* __restrict__ d_ptr,
+    float* __restrict__ out_ptr,
+    int64_t N,
+    float rcut,
+    float inv_rcut
+) {
+  int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= N) return;
+  float raw = (rcut - d_ptr[i]) * inv_rcut;
+  float u = fminf(fmaxf(raw, 0.0f), 1.0f);
+  float x = 1.0f - u;
+  float u2 = u * u;
+  float series = 1.0f + x * (4.0f + x * (10.0f + x * (20.0f + x * 35.0f)));
+  out_ptr[i] = (u2 * u2) * series;
+}
+
+__global__ void cutoff_envelope_bwd_kernel(
+    const float* __restrict__ g_ptr,
+    const float* __restrict__ d_ptr,
+    float* __restrict__ gd_ptr,
+    int64_t N,
+    float rcut,
+    float inv_rcut
+) {
+  int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= N) return;
+  float u = (rcut - d_ptr[i]) * inv_rcut;
+  if (u > 0.0f && u < 1.0f) {
+    float x = 1.0f - u;
+    float x2 = x * x;
+    float deriv = -280.0f * inv_rcut * (u * u * u) * (x2 * x2);
+    gd_ptr[i] = g_ptr[i] * deriv;
+  } else {
+    gd_ptr[i] = 0.0f;
+  }
+}
+
+at::Tensor cutoff_envelope_fwd_cuda(const at::Tensor& distance, double rcut) {
+  TORCH_CHECK(distance.is_cuda() && distance.scalar_type() == at::kFloat,
+              "dpa4c_cutoff_envelope expects CUDA float32 tensor");
+  auto dc = distance.contiguous();
+  int64_t N = dc.numel();
+  auto out = at::empty_like(dc);
+  if (N == 0) return out;
+  float rf = static_cast<float>(rcut);
+  float inv_rf = 1.0f / rf;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((N + 255) / 256));
+  hipLaunchKernelGGL(cutoff_envelope_fwd_kernel, grid, dim3(256), 0, stream,
+                     dc.data_ptr<float>(), out.data_ptr<float>(), N, rf, inv_rf);
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "cutoff_envelope_fwd_kernel failed");
+  return out;
+}
+
+at::Tensor cutoff_envelope_bwd_cuda(const at::Tensor& grad_out, const at::Tensor& distance, double rcut) {
+  auto gc = grad_out.contiguous();
+  auto dc = distance.contiguous();
+  int64_t N = dc.numel();
+  auto gd = at::empty_like(dc);
+  if (N == 0) return gd;
+  float rf = static_cast<float>(rcut);
+  float inv_rf = 1.0f / rf;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((N + 255) / 256));
+  hipLaunchKernelGGL(cutoff_envelope_bwd_kernel, grid, dim3(256), 0, stream,
+                     gc.data_ptr<float>(), dc.data_ptr<float>(), gd.data_ptr<float>(), N, rf, inv_rf);
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "cutoff_envelope_bwd_kernel failed");
+  return gd;
+}
+
+at::Tensor cutoff_envelope_fwd_cpu(const at::Tensor& distance, double rcut) {
+  auto u = at::clamp((rcut - distance) / rcut, 0.0, 1.0);
+  auto x = 1.0 - u;
+  auto series = 1.0 + x * (4.0 + x * (10.0 + x * (20.0 + x * 35.0)));
+  return u.pow(4) * series;
+}
+
+at::Tensor cutoff_envelope_bwd_cpu(const at::Tensor& grad_out, const at::Tensor& distance, double rcut) {
+  auto u = (rcut - distance) / rcut;
+  auto mask = (u > 0.0) & (u < 1.0);
+  auto x = 1.0 - u;
+  auto deriv = (-280.0 / rcut) * u.pow(3) * x.pow(4);
+  return at::where(mask, grad_out * deriv, at::zeros_like(distance));
+}
+
+at::Tensor cutoff_envelope_fwd_meta(const at::Tensor& distance, double rcut) {
+  return at::empty_like(distance);
+}
+
+at::Tensor cutoff_envelope_bwd_meta(const at::Tensor& grad_out, const at::Tensor& distance, double rcut) {
+  return at::empty_like(distance);
+}
+
+class CutoffEnvelopeFunction : public torch::autograd::Function<CutoffEnvelopeFunction> {
+ public:
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx, const at::Tensor& distance, double rcut) {
+    ctx->saved_data["rcut"] = rcut;
+    ctx->save_for_backward({distance});
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_cutoff_envelope_fwd_impl", "")
+        .typed<at::Tensor(const at::Tensor&, double)>();
+    return op.call(distance, rcut);
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grad_outputs) {
+    auto s = ctx->get_saved_variables();
+    double rcut = ctx->saved_data["rcut"].toDouble();
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_cutoff_envelope_bwd", "")
+        .typed<at::Tensor(const at::Tensor&, const at::Tensor&, double)>();
+    return {op.call(grad_outputs[0], s[0], rcut), at::Tensor()};
+  }
+};
+
+at::Tensor cutoff_envelope_autograd(const at::Tensor& distance, double rcut) {
+  return CutoffEnvelopeFunction::apply(distance, rcut);
+}
+
+// ================= 7. PACKED L2 TO STF MATRICES (FWD + BWD) =================
+
+__global__ void packed_l2_to_stf_fwd_kernel(
+    const float* __restrict__ in_ptr,   // [M, 5]
+    float* __restrict__ out_ptr,        // [M, 9]
+    int64_t M
+) {
+  int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M) return;
+  constexpr float c2 = 0.7071067811865475244f;  // 1/sqrt(2)
+  constexpr float c6 = 0.4082482904638630164f;  // 1/sqrt(6)
+  const float* p = in_ptr + m * 5;
+  float q0 = p[0], q1 = p[1], q2 = p[2], q3 = p[3], q4 = p[4];
+  float qxy = q0 * c2;
+  float qyz = q1 * c2;
+  float qxz = q3 * c2;
+  float qxx = -q2 * c6 + q4 * c2;
+  float qyy = -q2 * c6 - q4 * c2;
+  float qzz = 2.0f * q2 * c6;
+  float* o = out_ptr + m * 9;
+  o[0] = qxx; o[1] = qxy; o[2] = qxz;
+  o[3] = qxy; o[4] = qyy; o[5] = qyz;
+  o[6] = qxz; o[7] = qyz; o[8] = qzz;
+}
+
+__global__ void packed_l2_to_stf_bwd_kernel(
+    const float* __restrict__ go_ptr,   // [M, 9]
+    float* __restrict__ gi_ptr,         // [M, 5]
+    int64_t M
+) {
+  int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M) return;
+  constexpr float c2 = 0.7071067811865475244f;
+  constexpr float c6 = 0.4082482904638630164f;
+  const float* g = go_ptr + m * 9;
+  float* gi = gi_ptr + m * 5;
+  gi[0] = (g[1] + g[3]) * c2;
+  gi[1] = (g[5] + g[7]) * c2;
+  gi[2] = (-g[0] - g[4] + 2.0f * g[8]) * c6;
+  gi[3] = (g[2] + g[6]) * c2;
+  gi[4] = (g[0] - g[4]) * c2;
+}
+
+at::Tensor packed_l2_to_stf_fwd_cuda(const at::Tensor& packed) {
+  TORCH_CHECK(packed.is_cuda() && packed.scalar_type() == at::kFloat,
+              "dpa4c_packed_l2_to_stf expects CUDA float32 input");
+  TORCH_CHECK(packed.dim() >= 1 && packed.size(-1) == 5, "packed last dim must be 5");
+  auto pc = packed.contiguous();
+  int64_t M = pc.numel() / 5;
+  std::vector<int64_t> out_shape(pc.sizes().begin(), pc.sizes().end() - 1);
+  out_shape.push_back(3);
+  out_shape.push_back(3);
+  auto out = at::empty(out_shape, pc.options());
+  if (M == 0) return out;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((M + 255) / 256));
+  hipLaunchKernelGGL(packed_l2_to_stf_fwd_kernel, grid, dim3(256), 0, stream,
+                     pc.data_ptr<float>(), out.data_ptr<float>(), M);
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "packed_l2_to_stf_fwd_kernel failed");
+  return out;
+}
+
+at::Tensor packed_l2_to_stf_bwd_cuda(const at::Tensor& grad_out) {
+  auto gc = grad_out.contiguous();
+  int64_t M = gc.numel() / 9;
+  std::vector<int64_t> in_shape(gc.sizes().begin(), gc.sizes().end() - 2);
+  in_shape.push_back(5);
+  auto gi = at::empty(in_shape, gc.options());
+  if (M == 0) return gi;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((M + 255) / 256));
+  hipLaunchKernelGGL(packed_l2_to_stf_bwd_kernel, grid, dim3(256), 0, stream,
+                     gc.data_ptr<float>(), gi.data_ptr<float>(), M);
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "packed_l2_to_stf_bwd_kernel failed");
+  return gi;
+}
+
+at::Tensor packed_l2_to_stf_fwd_cpu(const at::Tensor& packed) {
+  double c2 = 1.0 / std::sqrt(2.0), c6 = 1.0 / std::sqrt(6.0);
+  auto q0 = packed.select(-1, 0), q1 = packed.select(-1, 1), q2 = packed.select(-1, 2);
+  auto q3 = packed.select(-1, 3), q4 = packed.select(-1, 4);
+  auto qxy = q0 * c2, qyz = q1 * c2, qxz = q3 * c2;
+  auto qxx = -q2 * c6 + q4 * c2;
+  auto qyy = -q2 * c6 - q4 * c2;
+  auto qzz = 2.0 * q2 * c6;
+  return at::stack({
+      at::stack({qxx, qxy, qxz}, -1),
+      at::stack({qxy, qyy, qyz}, -1),
+      at::stack({qxz, qyz, qzz}, -1)
+  }, -2);
+}
+
+at::Tensor packed_l2_to_stf_bwd_cpu(const at::Tensor& grad_out) {
+  double c2 = 1.0 / std::sqrt(2.0), c6 = 1.0 / std::sqrt(6.0);
+  auto g00 = grad_out.select(-2, 0).select(-1, 0);
+  auto g01 = grad_out.select(-2, 0).select(-1, 1);
+  auto g02 = grad_out.select(-2, 0).select(-1, 2);
+  auto g10 = grad_out.select(-2, 1).select(-1, 0);
+  auto g11 = grad_out.select(-2, 1).select(-1, 1);
+  auto g12 = grad_out.select(-2, 1).select(-1, 2);
+  auto g20 = grad_out.select(-2, 2).select(-1, 0);
+  auto g21 = grad_out.select(-2, 2).select(-1, 1);
+  auto g22 = grad_out.select(-2, 2).select(-1, 2);
+  return at::stack({
+      (g01 + g10) * c2,
+      (g12 + g21) * c2,
+      (-g00 - g11 + 2.0 * g22) * c6,
+      (g02 + g20) * c2,
+      (g00 - g11) * c2
+  }, -1);
+}
+
+at::Tensor packed_l2_to_stf_fwd_meta(const at::Tensor& packed) {
+  auto s = packed.sym_sizes();
+  c10::SymDimVector out_shape(s.begin(), s.end() - 1);
+  out_shape.push_back(c10::SymInt(3));
+  out_shape.push_back(c10::SymInt(3));
+  return at::empty_symint(out_shape, packed.options());
+}
+
+at::Tensor packed_l2_to_stf_bwd_meta(const at::Tensor& grad_out) {
+  auto s = grad_out.sym_sizes();
+  c10::SymDimVector in_shape(s.begin(), s.end() - 2);
+  in_shape.push_back(c10::SymInt(5));
+  return at::empty_symint(in_shape, grad_out.options());
+}
+
+class PackedL2ToStfFunction : public torch::autograd::Function<PackedL2ToStfFunction> {
+ public:
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx, const at::Tensor& packed) {
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_packed_l2_to_stf_fwd_impl", "")
+        .typed<at::Tensor(const at::Tensor&)>();
+    return op.call(packed);
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grad_outputs) {
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_packed_l2_to_stf_bwd", "")
+        .typed<at::Tensor(const at::Tensor&)>();
+    return {op.call(grad_outputs[0])};
+  }
+};
+
+at::Tensor packed_l2_to_stf_autograd(const at::Tensor& packed) {
+  return PackedL2ToStfFunction::apply(packed);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
@@ -1094,6 +1980,16 @@ TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
   m.def("dpa4c_aggregate_moments_fwd_impl(Tensor amp, Tensor basis, Tensor env, Tensor dst, Tensor c_idx, Tensor h_idx, SymInt n_total, float floor_val) -> (Tensor, Tensor)");
   m.def("dpa4c_aggregate_moments_bwd(Tensor grad_moments, Tensor grad_divisors, Tensor moments, Tensor divisors, Tensor amp, Tensor basis, Tensor env, Tensor dst, Tensor c_idx, Tensor h_idx) -> (Tensor, Tensor, Tensor)");
   m.def("dpa4c_aggregate_moments(Tensor amp, Tensor basis, Tensor env, Tensor dst, Tensor c_idx, Tensor h_idx, SymInt n_total, float floor_val) -> (Tensor, Tensor)");
+  m.def("dpa4c_counting_sort_csr(Tensor keys, Tensor mask, SymInt n_nodes) -> (Tensor, Tensor)");
+  m.def("dpa4c_angular_basis_fwd_impl(Tensor direction, int lmax) -> Tensor");
+  m.def("dpa4c_angular_basis_bwd(Tensor grad_out, Tensor direction, int lmax) -> Tensor");
+  m.def("dpa4c_angular_basis(Tensor direction, int lmax) -> Tensor");
+  m.def("dpa4c_cutoff_envelope_fwd_impl(Tensor distance, float rcut) -> Tensor");
+  m.def("dpa4c_cutoff_envelope_bwd(Tensor grad_out, Tensor distance, float rcut) -> Tensor");
+  m.def("dpa4c_cutoff_envelope(Tensor distance, float rcut) -> Tensor");
+  m.def("dpa4c_packed_l2_to_stf_fwd_impl(Tensor packed) -> Tensor");
+  m.def("dpa4c_packed_l2_to_stf_bwd(Tensor grad_out) -> Tensor");
+  m.def("dpa4c_packed_l2_to_stf(Tensor packed) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
@@ -1103,6 +1999,13 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
   m.impl("dpa4c_edge_film_mode_env_bwd", &edge_film_mode_env_bwd_cpu);
   m.impl("dpa4c_aggregate_moments_fwd_impl", &aggregate_moments_fwd_cpu);
   m.impl("dpa4c_aggregate_moments_bwd", &aggregate_moments_bwd_cpu);
+  m.impl("dpa4c_counting_sort_csr", &counting_sort_csr_cpu);
+  m.impl("dpa4c_angular_basis_fwd_impl", &angular_basis_fwd_cpu);
+  m.impl("dpa4c_angular_basis_bwd", &angular_basis_bwd_cpu);
+  m.impl("dpa4c_cutoff_envelope_fwd_impl", &cutoff_envelope_fwd_cpu);
+  m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_cpu);
+  m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cpu);
+  m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cpu);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
@@ -1112,6 +2015,13 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
   m.impl("dpa4c_edge_film_mode_env_bwd", &edge_film_mode_env_bwd_cuda);
   m.impl("dpa4c_aggregate_moments_fwd_impl", &aggregate_moments_fwd_cuda);
   m.impl("dpa4c_aggregate_moments_bwd", &aggregate_moments_bwd_cuda);
+  m.impl("dpa4c_counting_sort_csr", &counting_sort_csr_cuda);
+  m.impl("dpa4c_angular_basis_fwd_impl", &angular_basis_fwd_cuda);
+  m.impl("dpa4c_angular_basis_bwd", &angular_basis_bwd_cuda);
+  m.impl("dpa4c_cutoff_envelope_fwd_impl", &cutoff_envelope_fwd_cuda);
+  m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_cuda);
+  m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cuda);
+  m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cuda);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
@@ -1121,10 +2031,20 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
   m.impl("dpa4c_edge_film_mode_env_bwd", &edge_film_mode_env_bwd_meta);
   m.impl("dpa4c_aggregate_moments_fwd_impl", &aggregate_moments_fwd_meta);
   m.impl("dpa4c_aggregate_moments_bwd", &aggregate_moments_bwd_meta);
+  m.impl("dpa4c_counting_sort_csr", &counting_sort_csr_meta);
+  m.impl("dpa4c_angular_basis_fwd_impl", &angular_basis_fwd_meta);
+  m.impl("dpa4c_angular_basis_bwd", &angular_basis_bwd_meta);
+  m.impl("dpa4c_cutoff_envelope_fwd_impl", &cutoff_envelope_fwd_meta);
+  m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_meta);
+  m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_meta);
+  m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_meta);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Autograd, m) {
   m.impl("dpa4c_radial_swiglu", &radial_swiglu_autograd);
   m.impl("dpa4c_edge_film_mode_env", &edge_film_mode_env_autograd);
   m.impl("dpa4c_aggregate_moments", &aggregate_moments_autograd);
+  m.impl("dpa4c_angular_basis", &angular_basis_autograd);
+  m.impl("dpa4c_cutoff_envelope", &cutoff_envelope_autograd);
+  m.impl("dpa4c_packed_l2_to_stf", &packed_l2_to_stf_autograd);
 }
