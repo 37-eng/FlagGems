@@ -158,6 +158,93 @@ bmm_kernel = libentry()(libtuner(
 )(triton.heuristics(runtime.get_heuristic_config("bmm"))(_fixed_bmm_kernel)))
 
 
+@libentry()
+@triton.jit
+def bmm_small_strided_kernel(
+    A,
+    B,
+    O,
+    total,
+    mn,
+    N,
+    K: tl.constexpr,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_ob,
+    stride_om,
+    stride_on,
+    BLOCK_SIZE: tl.constexpr,
+    IS_FP64: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < total
+
+    b_idx = offs // mn
+    rem = offs - b_idx * mn
+    m_idx = rem // N
+    n_idx = rem - m_idx * N
+
+    a_base = b_idx * stride_ab + m_idx * stride_am
+    b_base = b_idx * stride_bb + n_idx * stride_bn
+
+    acc_dtype = tl.float64 if IS_FP64 else tl.float32
+    acc = tl.zeros((BLOCK_SIZE,), dtype=acc_dtype)
+    for k in tl.static_range(K):
+        a_val = tl.load(A + a_base + k * stride_ak, mask=mask, other=0.0)
+        b_val = tl.load(B + b_base + k * stride_bk, mask=mask, other=0.0)
+        acc += a_val.to(acc_dtype) * b_val.to(acc_dtype)
+
+    o_ptrs = O + b_idx * stride_ob + m_idx * stride_om + n_idx * stride_on
+    tl.store(o_ptrs, acc.to(O.dtype.element_ty), mask=mask)
+
+
+def _can_use_small_bmm(A, B):
+    batch, M, K = A.shape
+    _, _, N = B.shape
+    return (
+        batch >= 64
+        and 0 < K <= 32
+        and 0 < M * N <= 256
+        and A.dtype == B.dtype
+        and A.dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16)
+        and A.device == B.device
+    )
+
+
+def _launch_small_bmm(A, B, out):
+    batch, M, K = A.shape
+    _, _, N = B.shape
+    mn = M * N
+    total = batch * mn
+    grid = (triton.cdiv(total, 256),)
+    with torch_device_fn.device(A.device):
+        bmm_small_strided_kernel[grid](
+            A,
+            B,
+            out,
+            total,
+            mn,
+            N,
+            K=K,
+            stride_ab=A.stride(0),
+            stride_am=A.stride(1),
+            stride_ak=A.stride(2),
+            stride_bb=B.stride(0),
+            stride_bk=B.stride(1),
+            stride_bn=B.stride(2),
+            stride_ob=out.stride(0),
+            stride_om=out.stride(1),
+            stride_on=out.stride(2),
+            BLOCK_SIZE=256,
+            IS_FP64=A.dtype == torch.float64,
+            num_warps=4,
+        )
+
+
 def bmm(A, B):
     logger.debug("GEMS BMM")
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
@@ -165,6 +252,14 @@ def bmm(A, B):
     batch, M, K = A.shape
     _, _, N = B.shape
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+    if _can_use_small_bmm(A, B):
+        _launch_small_bmm(A, B, out)
+        return out
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -194,6 +289,14 @@ def bmm_out(A, B, out):
     assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, K = A.shape
     _, _, N = B.shape
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+    if _can_use_small_bmm(A, B) and out.dtype == A.dtype:
+        _launch_small_bmm(A, B, out)
+        return out
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),

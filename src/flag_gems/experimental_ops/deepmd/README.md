@@ -122,7 +122,8 @@ Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this
 - `runtime/backend/_hygon/ops/index_add.py`: static `_index_add_last_dim_kernel` and `FLAGGEMS_SKIP_INDEX_SYNC` option eliminating blocking D2H `.equal()` syncs while preserving in-kernel bounds masks.
 - `runtime/backend/_hygon/ops/sqrt.py`: IEEE round-to-nearest `tl.sqrt_rn` kernel avoiding approximate `v_sqrt_f32` drift.
 - `runtime/backend/_hygon/ops/mul.py` & `ops/add.py`: `mul_1d_contig_kernel` and `add_1d_contig_kernel`.
-- `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: `(64, 64, 32)` tile config for `(359426, 688) x (688, 768)` and `other=0.0` peel/mask guards.
+- `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: `(64, 64, 32)` tile config for `(359426, 688) x (688, 768)`, `other=0.0` peel/mask guards, and generic `bmm_small_strided_kernel` (`batch >= 64, K <= 32, M*N <= 256`, cutting `aten::bmm` Self CUDA from `3.19 ms` to `1.32 ms`).
+- `ops/linalg_inv_ex.py`: generic closed-form `[..., 3, 3]` Triton matrix inverse (internal FP64 arithmetic, LU fallback otherwise), covering `aten.linalg_inv_ex.default`.
 - `runtime/backend/_hygon/__init__.py`: `CUSTOMIZED_UNUSED_OPS = ("concat", "concatenate")` so autograd flows through `aten::cat`.
 - `dpa4c_ops.hip` Plan 2 Eager submodule fusions (`flag_gems_deepmd::*`):
   - `dpa4c_counting_sort_csr`: deterministic $O(E)$ GPU counting-sort + 3-kernel exclusive scan + bin stabilization replacing `aten::sort(stable=True)` + `searchsorted` in `build_edge_csr`.
@@ -133,17 +134,17 @@ Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this
 ### Verified 5-Scale Dynamic Results (AlMgCu Strict FP32 on BW1101)
 
 Standalone 6,912-atom `(6,6,6)` profile (`phase3_bench.py`, isolated fresh process):
-- Native Eager `.pt` (GPU neighbor): `146.79 ms` median, `11.82 GiB` peak VRAM
-- Full FlagGems Eager (`Excl div + DPA4C` + Plan 2 fusions): `62.89 ms` median (`min 62.24 ms`, **`2.33x`** vs BW1101 native GPU-nbor `.pt`), `3.31 GiB` peak VRAM (**`3.57x`** less), Pure ATen coverage `442/480 = 92.08%` (`456/494 = 92.31%` incl. custom ops), `Self CUDA = 35.10 ms`
+- Native Eager `.pt` (GPU neighbor): `146.90 ms` median, `11.82 GiB` peak VRAM
+- Full FlagGems Eager (`Excl div + DPA4C` + Plan 2 fusions + `bmm_small` + `linalg_inv_ex`): **`60.52 ms`** median (`min 59.23 ms`, **`2.43x`** vs BW1101 native GPU-nbor `.pt`), **`2.11 GiB`** peak VRAM (**`5.60x`** reduction), Pure ATen coverage **`443/479 = 92.48%`** (`457/493 = 92.70%` incl. custom ops), `Self CUDA = 33.25 ms`, `Self CPU = 63.39 ms`
 
 Sequential 5-scale dynamic sweep (`phase4_5scale.py`, `exclude=DEFAULT_EAGER_EXCLUDE`):
 
-| Supercell | Atoms | Native GPU-nbor `.pt` (ms) | Phase 2 Base FlagGems (ms) | Full FlagGems + Plan 2 Fusions (ms) | Pure ATen Cov | Force `rel_l2` | Virial `rel_l2` |
+| Supercell | Atoms | Native GPU-nbor `.pt` (ms) | Phase 2 Base FlagGems (ms) | Full FlagGems Eager (ms) | Pure ATen Cov | Force `rel_l2` | Virial `rel_l2` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `(4, 4, 4)` | 2,048 | 40.43 | 103.15 | **54.60** | 92.08% (`442/480`) | `7.46e-06` | `4.02e-07` |
-| `(8, 4, 4)` | 4,096 | 78.04 | 119.97 | **56.18** | 92.08% (`442/480`) | `7.47e-06` | `5.18e-07` |
-| `(8, 5, 4)` | 5,120 | 98.33 | 136.22 | **58.87** | 92.08% (`442/480`) | `7.53e-06` | `4.67e-07` |
-| `(6, 6, 6)` | 6,912 | 146.16 | 156.74 | **61.56** | 92.08% (`442/480`) | `7.37e-06` | `4.29e-07` |
-| `(8, 8, 4)` | 8,192 | 181.69 | 169.79 | **64.74** | 92.08% (`442/480`) | `7.45e-06` | `4.27e-07` |
+| `(4, 4, 4)` | 2,048 | 46.46 | 106.80 | **58.58** | 92.48% (`443/479`) | `7.47e-06` | `4.66e-07` |
+| `(8, 4, 4)` | 4,096 | 87.35 | 130.85 | **62.89** | 92.48% (`443/479`) | `7.50e-06` | `4.89e-07` |
+| `(8, 5, 4)` | 5,120 | 112.59 | 143.93 | **61.29** | 92.48% (`443/479`) | `7.53e-06` | `4.55e-07` |
+| `(6, 6, 6)` | 6,912 | 160.10 | 192.99 | **74.89** | 92.48% (`443/479`) | `7.39e-06` | `4.49e-07` |
+| `(8, 8, 4)` | 8,192 | 204.10 | 182.10 | **69.91** | 92.48% (`443/479`) | `7.43e-06` | `4.20e-07` |
 
-6,912-atom sweep MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU **`19.35%`**, Actual Folded MFU **`4.79%`**.
+6,912-atom sweep MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU **`15.91%`**, Actual Folded MFU **`3.94%`** (at `74.89 ms` sweep latency).
