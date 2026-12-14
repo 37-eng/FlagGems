@@ -1241,6 +1241,26 @@ __global__ void csr_stabilize_rows_kernel(
   if (v >= n_nodes) return;  // real nodes only; bin n_nodes handled in parallel below
   int64_t start = row_ptr_full[v];
   int64_t end = row_ptr_full[v + 1];
+  int64_t len = end - start;
+  if (len <= 1) return;
+  if (len <= 128) {
+    idx_t buf[128];
+    bool sorted = true;
+    idx_t prev = order[start];
+    buf[0] = prev;
+    for (int64_t i = 1; i < len; ++i) {
+      idx_t val = order[start + i];
+      buf[i] = val;
+      if (val < prev) sorted = false;
+      prev = val;
+    }
+    if (sorted) return;
+    shell_sort_range(buf, 0, len);
+    for (int64_t i = 0; i < len; ++i) {
+      order[start + i] = buf[i];
+    }
+    return;
+  }
   shell_sort_range(order, start, end);
 }
 

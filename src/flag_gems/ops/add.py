@@ -47,6 +47,75 @@ def add_1d_contig_kernel(
     tl.store(out_ptr + offsets, res, mask=mask)
 
 
+@libentry()
+@triton.jit
+def add_bias_last_dim_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    M,
+    N,
+    alpha,
+    GRID_X,
+    HAS_ALPHA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row_block = ext.program_id(1).to(tl.int64) * GRID_X + ext.program_id(0).to(tl.int64)
+    offs_m = row_block * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
+    mask_n = offs_n < N
+    b = tl.load(b_ptr + offs_n, mask=mask_n, other=0)
+    if HAS_ALPHA:
+        b = b * alpha
+    mask = (offs_m[:, None] < M) & mask_n[None, :]
+    ptrs = offs_m[:, None] * N + offs_n[None, :]
+    a = tl.load(a_ptr + ptrs, mask=mask, other=0)
+    tl.store(out_ptr + ptrs, a + b[None, :], mask=mask)
+
+
+def _can_use_add_bias_last_dim(A, B):
+    return (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.device == B.device
+        and A.dtype == B.dtype
+        and A.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and A.ndim >= 2
+        and B.ndim == 1
+        and A.shape[-1] == B.shape[0]
+        and 1 < B.shape[0] <= 2048
+        and A.numel() >= 4096
+    )
+
+
+def _launch_add_bias_last_dim(A, B, out, alpha):
+    D = A.shape[-1]
+    M = A.numel() // D
+    block_n = max(32, triton.next_power_of_2(D))
+    block_m = 8 if block_n <= 256 else (4 if block_n <= 512 else 2)
+    num_warps = 8 if (block_m * block_n) >= 1024 else 4
+    num_blocks = triton.cdiv(M, block_m)
+    grid_x = min(num_blocks, 65535)
+    grid_y = triton.cdiv(num_blocks, grid_x)
+    with torch_device_fn.device(A.device):
+        add_bias_last_dim_kernel[(grid_x, grid_y, 1)](
+            A,
+            B,
+            out,
+            M,
+            D,
+            alpha,
+            grid_x,
+            HAS_ALPHA=(alpha != 1),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
+        )
+
+
 def _can_use_add_1d_contig(A, B):
     return (
         isinstance(A, torch.Tensor)
@@ -162,6 +231,10 @@ def add(A, B, *, alpha=1):
                     num_warps=8,
                 )
             return out
+        if _can_use_add_bias_last_dim(A, B):
+            out = torch.empty_like(A)
+            _launch_add_bias_last_dim(A, B, out, alpha)
+            return out
         return add_func(A, B, alpha)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha)
@@ -194,6 +267,9 @@ def add_(A, B, *, alpha=1):
                     BLOCK_SIZE=block,
                     num_warps=8,
                 )
+            return A
+        if _can_use_add_bias_last_dim(A, B):
+            _launch_add_bias_last_dim(A, B, A, alpha)
             return A
         return add_func(A, B, alpha, out0=A)
     elif isinstance(A, torch.Tensor):
