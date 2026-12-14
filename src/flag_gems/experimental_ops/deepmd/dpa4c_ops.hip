@@ -1988,6 +1988,206 @@ at::Tensor packed_l2_to_stf_autograd(const at::Tensor& packed) {
   return PackedL2ToStfFunction::apply(packed);
 }
 
+// ================= 8. FUSED EDGE-VECTOR & PADDED GRAPH BUILDER =================
+
+template <typename scalar_t>
+__global__ __launch_bounds__(256) void build_edge_graph_kernel(
+    const int64_t* __restrict__ i_idx,
+    const int64_t* __restrict__ j_idx,
+    const int64_t* __restrict__ shifts,
+    const int64_t* __restrict__ nf_id,
+    const scalar_t* __restrict__ coord,
+    const scalar_t* __restrict__ box,
+    const int64_t* __restrict__ frame_offsets,
+    int64_t* __restrict__ edge_index,
+    scalar_t* __restrict__ edge_vec,
+    bool* __restrict__ edge_mask,
+    int64_t e_real,
+    int64_t e_cap
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (e >= e_cap) return;
+
+  if (e >= e_real) {
+    edge_index[e] = 0;
+    edge_index[e_cap + e] = 0;
+    int64_t base3 = e * 3;
+    edge_vec[base3] = static_cast<scalar_t>(0);
+    edge_vec[base3 + 1] = static_cast<scalar_t>(0);
+    edge_vec[base3 + 2] = static_cast<scalar_t>(0);
+    edge_mask[e] = false;
+    return;
+  }
+
+  int64_t f = nf_id ? nf_id[e] : 0;
+  int64_t off = frame_offsets ? frame_offsets[f] : 0;
+  int64_t ii = i_idx[e] + off;
+  int64_t jj = j_idx[e] + off;
+
+  edge_index[e] = jj;
+  edge_index[e_cap + e] = ii;
+
+  const scalar_t* ri = coord + ii * 3;
+  const scalar_t* rj = coord + jj * 3;
+  scalar_t vx = rj[0] - ri[0];
+  scalar_t vy = rj[1] - ri[1];
+  scalar_t vz = rj[2] - ri[2];
+
+  if (box != nullptr) {
+    const int64_t* se = shifts + e * 3;
+    scalar_t s0 = static_cast<scalar_t>(se[0]);
+    scalar_t s1 = static_cast<scalar_t>(se[1]);
+    scalar_t s2 = static_cast<scalar_t>(se[2]);
+    const scalar_t* bf = box + f * 9;
+    vx += s0 * bf[0] + s1 * bf[3] + s2 * bf[6];
+    vy += s0 * bf[1] + s1 * bf[4] + s2 * bf[7];
+    vz += s0 * bf[2] + s1 * bf[5] + s2 * bf[8];
+  }
+
+  int64_t base3 = e * 3;
+  edge_vec[base3] = vx;
+  edge_vec[base3 + 1] = vy;
+  edge_vec[base3 + 2] = vz;
+  edge_mask[e] = true;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> build_edge_graph_cuda(
+    const at::Tensor& i_idx,
+    const at::Tensor& j_idx,
+    const at::Tensor& shifts,
+    const at::Tensor& nf_id,
+    const at::Tensor& coord,
+    const c10::optional<at::Tensor>& box_opt,
+    const at::Tensor& frame_offsets,
+    int64_t edge_capacity
+) {
+  TORCH_CHECK(i_idx.is_cuda() && j_idx.is_cuda() && shifts.is_cuda() && coord.is_cuda(),
+              "dpa4c_build_edge_graph inputs must be CUDA tensors");
+  TORCH_CHECK(coord.dim() == 2 && coord.size(1) == 3, "coord must be [N, 3]");
+  int64_t e_real = i_idx.numel();
+  TORCH_CHECK(j_idx.numel() == e_real, "i_idx and j_idx length mismatch");
+  TORCH_CHECK(shifts.dim() == 2 && shifts.size(0) == e_real && shifts.size(1) == 3,
+              "shifts must be [E, 3]");
+  TORCH_CHECK(edge_capacity >= e_real, "edge overflow: ", e_real, " > ", edge_capacity);
+
+  auto ic = i_idx.to(at::kLong).contiguous();
+  auto jc = j_idx.to(at::kLong).contiguous();
+  auto sc = shifts.to(at::kLong).contiguous();
+  auto cc = coord.contiguous();
+
+  at::Tensor nfc;
+  const int64_t* nfc_ptr = nullptr;
+  if (nf_id.numel() > 0) {
+    TORCH_CHECK(nf_id.numel() == e_real, "nf_id length mismatch");
+    nfc = nf_id.to(at::kLong).contiguous();
+    nfc_ptr = nfc.data_ptr<int64_t>();
+  }
+
+  at::Tensor offc;
+  const int64_t* off_ptr = nullptr;
+  if (frame_offsets.numel() > 0) {
+    offc = frame_offsets.to(at::kLong).contiguous();
+    off_ptr = offc.data_ptr<int64_t>();
+  }
+
+  auto edge_index = at::empty({2, edge_capacity}, ic.options());
+  auto edge_vec = at::empty({edge_capacity, 3}, cc.options());
+  auto edge_mask = at::empty({edge_capacity}, ic.options().dtype(at::kBool));
+  if (edge_capacity == 0) {
+    return {edge_index, edge_vec, edge_mask};
+  }
+
+  at::Tensor bc;
+  bool has_box = box_opt.has_value() && box_opt.value().defined();
+  if (has_box) {
+    bc = box_opt.value().to(cc.device(), cc.scalar_type()).reshape({-1, 3, 3}).contiguous();
+  }
+
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>((edge_capacity + 255) / 256));
+  AT_DISPATCH_FLOATING_TYPES(cc.scalar_type(), "build_edge_graph_cuda", [&] {
+    const scalar_t* box_ptr = has_box ? bc.data_ptr<scalar_t>() : nullptr;
+    hipLaunchKernelGGL(
+        build_edge_graph_kernel<scalar_t>,
+        grid,
+        dim3(256),
+        0,
+        stream,
+        ic.data_ptr<int64_t>(),
+        jc.data_ptr<int64_t>(),
+        sc.data_ptr<int64_t>(),
+        nfc_ptr,
+        cc.data_ptr<scalar_t>(),
+        box_ptr,
+        off_ptr,
+        edge_index.data_ptr<int64_t>(),
+        edge_vec.data_ptr<scalar_t>(),
+        edge_mask.data_ptr<bool>(),
+        e_real,
+        edge_capacity);
+  });
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "build_edge_graph_kernel failed");
+  return {edge_index, edge_vec, edge_mask};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> build_edge_graph_cpu(
+    const at::Tensor& i_idx,
+    const at::Tensor& j_idx,
+    const at::Tensor& shifts,
+    const at::Tensor& nf_id,
+    const at::Tensor& coord,
+    const c10::optional<at::Tensor>& box_opt,
+    const at::Tensor& frame_offsets,
+    int64_t edge_capacity
+) {
+  int64_t e_real = i_idx.numel();
+  TORCH_CHECK(edge_capacity >= e_real, "edge overflow: ", e_real, " > ", edge_capacity);
+  auto ic = i_idx.to(at::kLong);
+  auto jc = j_idx.to(at::kLong);
+  at::Tensor nf_use = (nf_id.numel() > 0)
+      ? nf_id.to(at::kLong)
+      : at::zeros({e_real}, ic.options());
+  at::Tensor off = (frame_offsets.numel() > 0)
+      ? frame_offsets.to(at::kLong).index_select(0, nf_use)
+      : at::zeros({e_real}, ic.options());
+  auto i_flat = ic + off;
+  auto j_flat = jc + off;
+  auto ev_real = coord.index_select(0, j_flat) - coord.index_select(0, i_flat);
+  if (box_opt.has_value() && box_opt.value().defined()) {
+    auto b3 = box_opt.value().to(coord.scalar_type()).reshape({-1, 3, 3});
+    auto b_e = b3.index_select(0, nf_use);
+    auto s_f = shifts.to(coord.scalar_type()).unsqueeze(1);
+    ev_real = ev_real + at::bmm(s_f, b_e).squeeze(1);
+  }
+  auto ei_real = at::stack({j_flat, i_flat}, 0);
+  int64_t n_pad = edge_capacity - e_real;
+  auto ei = (n_pad > 0)
+      ? at::cat({ei_real, at::zeros({2, n_pad}, ei_real.options())}, 1)
+      : ei_real;
+  auto ev = (n_pad > 0)
+      ? at::cat({ev_real, at::zeros({n_pad, 3}, ev_real.options())}, 0)
+      : ev_real;
+  auto mask = at::arange(edge_capacity, ic.options()) < e_real;
+  return {ei, ev, mask};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> build_edge_graph_meta(
+    const at::Tensor& i_idx,
+    const at::Tensor& j_idx,
+    const at::Tensor& shifts,
+    const at::Tensor& nf_id,
+    const at::Tensor& coord,
+    const c10::optional<at::Tensor>& box_opt,
+    const at::Tensor& frame_offsets,
+    c10::SymInt edge_capacity
+) {
+  return {
+      at::empty_symint({c10::SymInt(2), edge_capacity}, i_idx.options().dtype(at::kLong)),
+      at::empty_symint({edge_capacity, c10::SymInt(3)}, coord.options()),
+      at::empty_symint({edge_capacity}, i_idx.options().dtype(at::kBool)),
+  };
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
@@ -2010,6 +2210,7 @@ TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
   m.def("dpa4c_packed_l2_to_stf_fwd_impl(Tensor packed) -> Tensor");
   m.def("dpa4c_packed_l2_to_stf_bwd(Tensor grad_out) -> Tensor");
   m.def("dpa4c_packed_l2_to_stf(Tensor packed) -> Tensor");
+  m.def("dpa4c_build_edge_graph(Tensor i_idx, Tensor j_idx, Tensor shifts, Tensor nf_id, Tensor coord, Tensor? box, Tensor frame_offsets, SymInt edge_capacity) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
@@ -2026,6 +2227,7 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
   m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_cpu);
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cpu);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cpu);
+  m.impl("dpa4c_build_edge_graph", &build_edge_graph_cpu);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
@@ -2042,6 +2244,7 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
   m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_cuda);
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cuda);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cuda);
+  m.impl("dpa4c_build_edge_graph", &build_edge_graph_cuda);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
@@ -2058,6 +2261,7 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
   m.impl("dpa4c_cutoff_envelope_bwd", &cutoff_envelope_bwd_meta);
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_meta);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_meta);
+  m.impl("dpa4c_build_edge_graph", &build_edge_graph_meta);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Autograd, m) {

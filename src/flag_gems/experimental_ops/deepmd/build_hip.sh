@@ -32,3 +32,16 @@ hipcc -x hip -std=c++17 --offload-arch="$arch" -O3 -shared -fPIC \
   -ltorch -ltorch_cpu -ltorch_hip -lc10 -lc10_hip \
   -D_GLIBCXX_USE_CXX11_ABI="${cxx11_abi}" \
   "$sources/dpa4c_ops.hip" -o "$out/libdpa4c_ops.so"
+
+# 4. Hygon rocBLAS FP32 SGEMM bridge for FlagGems _hygon/ops/mm.py
+dtk_dir=${DTK_DIR:-/opt/dtk}
+if [ -f "${dtk_dir}/include/rocblas/rocblas.h" ] || [ -f "${dtk_dir}/rocblas/include/rocblas.h" ]; then
+  rocblas_inc="${dtk_dir}/include"
+  rocblas_lib="${dtk_dir}/lib"
+  hipcc -x hip -std=c++17 --offload-arch="$arch" -O3 -shared -fPIC \
+    -I"${rocblas_inc}" \
+    -L"${rocblas_lib}" \
+    -Wl,-rpath,"${rocblas_lib}" \
+    -lrocblas \
+    "$sources/hygon_mm_rocblas.hip" -o "$out/libhygon_mm_rocblas.so"
+fi

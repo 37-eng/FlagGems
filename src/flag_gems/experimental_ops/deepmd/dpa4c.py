@@ -115,6 +115,22 @@ def dpa4c_packed_l2_to_stf(packed: torch.Tensor) -> torch.Tensor:
     return torch.ops.flag_gems_deepmd.dpa4c_packed_l2_to_stf(packed)
 
 
+def dpa4c_build_edge_graph(
+    i_idx: torch.Tensor,
+    j_idx: torch.Tensor,
+    shifts: torch.Tensor,
+    nf_id: torch.Tensor,
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    frame_offsets: torch.Tensor,
+    edge_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused single-kernel edge-vector computation and guard padding."""
+    return torch.ops.flag_gems_deepmd.dpa4c_build_edge_graph(
+        i_idx, j_idx, shifts, nf_id, coord, box, frame_offsets, int(edge_capacity)
+    )
+
+
 def dpa4c_neighbor_search(
     positions: torch.Tensor,
     cell: torch.Tensor | None,

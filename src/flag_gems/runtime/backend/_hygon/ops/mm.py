@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import logging
+import os
+from pathlib import Path
 
 import torch
 import triton
@@ -182,6 +185,95 @@ def get_higher_dtype(a, b):
             return a
 
 
+_ROCBLAS_LIB = None
+
+
+def _load_hygon_rocblas():
+    global _ROCBLAS_LIB
+    if _ROCBLAS_LIB is not None:
+        return None if _ROCBLAS_LIB is False else _ROCBLAS_LIB
+    if os.environ.get("FLAGGEMS_DISABLE_ROCBLAS_MM") == "1":
+        _ROCBLAS_LIB = False
+        return None
+    candidates = []
+    env_lib = os.environ.get("FLAGGEMS_HYGON_MM_LIB")
+    if env_lib:
+        candidates.append(Path(env_lib))
+    dpa4c_lib = os.environ.get("FLAGGEMS_DPA4C_LIB")
+    if dpa4c_lib:
+        candidates.append(Path(dpa4c_lib).parent / "libhygon_mm_rocblas.so")
+    candidates.append(
+        Path(__file__).resolve().parents[3]
+        / "experimental_ops"
+        / "deepmd"
+        / "libhygon_mm_rocblas.so"
+    )
+    for path in candidates:
+        if path.is_file():
+            try:
+                lib = ctypes.CDLL(str(path))
+                c_vp = ctypes.c_void_p
+                c_i = ctypes.c_int
+                lib.hygon_rocblas_sgemm.argtypes = [
+                    c_vp, c_i, c_i, c_i, c_i, c_i, c_vp, c_i, c_vp, c_i, c_vp, c_i
+                ]
+                lib.hygon_rocblas_sgemm.restype = c_i
+                _ROCBLAS_LIB = lib
+                return lib
+            except OSError:
+                continue
+    _ROCBLAS_LIB = False
+    return None
+
+
+def _try_rocblas_sgemm(a, b, out):
+    if (
+        a.dtype is not torch.float32
+        or b.dtype is not torch.float32
+        or out.dtype is not torch.float32
+        or not (a.is_cuda and b.is_cuda and out.is_cuda)
+    ):
+        return False
+    M, K = a.shape
+    _, N = b.shape
+    if M <= 0 or N <= 0 or K <= 0 or (M * N * K) < 4194304:
+        return False
+    if out.stride(1) != 1 or out.stride(0) < N:
+        return False
+    if a.stride(1) == 1 and a.stride(0) >= K:
+        trans_a, lda = 0, a.stride(0)
+    elif a.stride(0) == 1 and a.stride(1) >= M:
+        trans_a, lda = 1, a.stride(1)
+    else:
+        return False
+    if b.stride(1) == 1 and b.stride(0) >= N:
+        trans_b, ldb = 0, b.stride(0)
+    elif b.stride(0) == 1 and b.stride(1) >= K:
+        trans_b, ldb = 1, b.stride(1)
+    else:
+        return False
+    lib = _load_hygon_rocblas()
+    if lib is None:
+        return False
+    with torch_device_fn.device(a.device):
+        stream_ptr = torch.cuda.current_stream(a.device).cuda_stream
+        rc = lib.hygon_rocblas_sgemm(
+            ctypes.c_void_p(stream_ptr),
+            trans_a,
+            trans_b,
+            M,
+            N,
+            K,
+            ctypes.c_void_p(a.data_ptr()),
+            lda,
+            ctypes.c_void_p(b.data_ptr()),
+            ldb,
+            ctypes.c_void_p(out.data_ptr()),
+            out.stride(0),
+        )
+    return rc == 0
+
+
 def _mm_tile_config(M, N, K):
     block_k = 16 if K <= 16 else 32
     return (64, 64, block_k, 8, 1, 4)
@@ -202,6 +294,8 @@ def mm(a, b):
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
+    if _try_rocblas_sgemm(a, b, c):
+        return c
     bm, bn, bk, gm, stages, warps = _mm_tile_config(M, N, K)
     # launch kernel
     grid = lambda META: (
@@ -246,6 +340,8 @@ def mm_out(a, b, *, out):
     _, N = b.shape
     # allocates output
     c = out
+    if _try_rocblas_sgemm(a, b, c):
+        return c
     bm, bn, bk, gm, stages, warps = _mm_tile_config(M, N, K)
     # launch kernel
     grid = lambda META: (

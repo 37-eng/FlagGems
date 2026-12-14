@@ -8,6 +8,7 @@ from .concat_first import apply as concat_first
 from .dpa4c import (
     dpa4c_aggregate_moments,
     dpa4c_angular_basis,
+    dpa4c_build_edge_graph,
     dpa4c_counting_sort_csr,
     dpa4c_cutoff_envelope,
     dpa4c_edge_film_mode_env,
@@ -67,6 +68,7 @@ __all__ = [
     "dpa4c_angular_basis",
     "dpa4c_cutoff_envelope",
     "dpa4c_packed_l2_to_stf",
+    "dpa4c_build_edge_graph",
     "dpa4c_neighbor_search",
     "dpa4c_pair_table_folding",
     "dpa4c_eager_context",

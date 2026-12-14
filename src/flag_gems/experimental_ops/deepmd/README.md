@@ -27,6 +27,7 @@ and DPA4C-Plus (`pt_expt` AOTInductor `.pt2`) fused operators.
 | `dpa4c_radial_swiglu` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | Zero-preactivation fused linear + SwiGLU Fwd/Bwd (`CPU`/`CUDA`/`Meta`/`Autograd`), eliminating `[E, 2H]` pre-activation storage. |
 | `dpa4c_edge_film_mode_env` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | Fused pair-table gather + FiLM + radial mode dot + cutoff envelope Fwd/Bwd, paired with joint `[H, C+R]` projection to eliminate `[E, C, R]` materialization and narrow `N=4/K=4` GEMMs. |
 | `dpa4c_aggregate_moments` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | Zero-concat O(E) counting-sort CSR moment reduction (arbitrary `dst`, zero host sync) + branch-free specialized Bwd for `(C=128, B=16, A=95)` with generic fallback. |
+| `dpa4c_build_edge_graph` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | Single-kernel edge-vector calculation (`r_j - r_i + S @ box`, FP32/FP64, multi-frame & single-frame fast path) + bucketed guard padding (`edge_bucket_size`). |
 
 ## Build HIP Libraries (`gfx938`)
 
@@ -34,8 +35,9 @@ and DPA4C-Plus (`pt_expt` AOTInductor `.pt2`) fused operators.
 bash src/flag_gems/experimental_ops/deepmd/build_hip.sh /path/to/lib
 ```
 
-This builds `libdistance3.so`, `libneighbor_fp32.so`, `libgpu_neighbor_graph.so`, and
-`libdpa4c_ops.so` into `/path/to/lib`. Set `OFFLOAD_ARCH` or `PYTHON` if needed.
+This builds `libdistance3.so`, `libneighbor_fp32.so`, `libgpu_neighbor_graph.so`,
+`libdpa4c_ops.so`, and (when DTK rocBLAS is available) `libhygon_mm_rocblas.so`
+into `/path/to/lib`. Set `OFFLOAD_ARCH`, `DTK_DIR`, or `PYTHON` if needed.
 
 ## DPA4C-Plus Export & FlagOS Runtime Usage
 
@@ -120,14 +122,15 @@ Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this
 - `ops/sum.py`: 2D-grid `sum_dim_kernel_small_inner` (`K=1, N<=64`, `tl.int64` offsets, `grid_x <= 65535`) and `sum_dim_kernel_non_inner_tiled`.
 - `ops/index_select.py`: coalesced `index_select_dim0_kernel` and `index_select_last_dim_kernel` avoiding `dim_compress` + transpose copies.
 - `runtime/backend/_hygon/ops/index_add.py`: static `_index_add_last_dim_kernel`, `FLAGGEMS_SKIP_INDEX_SYNC`, and stream-capture-safe `_assert_index_in_bounds` across all paths enabling zero-sync `torch.cuda.CUDAGraph` capture while preserving in-kernel bounds masks.
-- `dpa4c_eager.py`: bounded multi-signature `_HipGraphDispatcher` around `exported_module` (`enable_hip_graph=True`, `max_graph_signatures=8`), bypassing replay automatically under `TorchDispatchMode` (`audit_aten_coverage`).
+- `dpa4c_eager.py`: bounded multi-signature `_HipGraphDispatcher` around `exported_module` (`enable_hip_graph=True`, `max_graph_signatures=8`), fast single-frame GPU `build_neighbor_graph_vesin` path with `dpa4c_build_edge_graph` + dynamic edge bucket alignment (`edge_bucket_size=4096`), bypassing HIP Graph replay automatically under `TorchDispatchMode` (`audit_aten_coverage`).
 - `runtime/backend/_hygon/ops/sqrt.py`: IEEE round-to-nearest `tl.sqrt_rn` kernel avoiding approximate `v_sqrt_f32` drift.
 - `runtime/backend/_hygon/ops/mul.py` & `ops/add.py`: `mul_1d_contig_kernel`, `add_1d_contig_kernel`, and generic tail-dim broadcast `add_bias_last_dim_kernel` (cutting `aten::add` Self CUDA from `2.74 ms` to `1.55 ms`).
-- `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: `(64, 64, 32)` tile config for `(359426, 688) x (688, 768)`, `other=0.0` peel/mask guards, and generic `bmm_small_strided_kernel` / `bmm_small_strided_dynk_kernel` (`batch >= 64, K <= 64, M*N <= 256`, cutting `aten::bmm` Self CUDA from `3.19 ms` to `0.74 ms`).
+- `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: general FP32 `hygon_rocblas_sgemm` (`libhygon_mm_rocblas.so`) fast path inside FlagGems `mm` / `mm_out` (`M * N * K >= 4,194,304`, supporting both row-major and transposed contiguous strides without extra copies + HIP Graph capture-safe, with Triton `(64, 64, 32)` fallback), `other=0.0` peel/mask guards, and generic `bmm_small_strided_kernel` / `bmm_small_strided_dynk_kernel` (`batch >= 64, K <= 64, M*N <= 256`, cutting `aten::bmm` Self CUDA from `3.19 ms` to `0.74 ms`).
 - `ops/linalg_inv_ex.py`: generic closed-form `[..., 3, 3]` Triton matrix inverse (internal FP64 arithmetic, LU fallback otherwise), covering `aten.linalg_inv_ex.default`.
 - `runtime/backend/_hygon/__init__.py`: `CUSTOMIZED_UNUSED_OPS = ("concat", "concatenate")` so autograd flows through `aten::cat`.
-- `dpa4c_ops.hip` Plan 2 Eager submodule fusions (`flag_gems_deepmd::*`):
+- `dpa4c_ops.hip` Eager & neighbor-graph custom ops (`flag_gems_deepmd::*`):
   - `dpa4c_counting_sort_csr`: deterministic $O(E)$ GPU counting-sort + 3-kernel exclusive scan + bin stabilization replacing `aten::sort(stable=True)` + `searchsorted` in `build_edge_csr`.
+  - `dpa4c_build_edge_graph`: fused single-kernel `edge_vec` + guard padding replacing ATen index/broadcast/concat ops in `neighbor_graph_from_ijs`.
   - `dpa4c_angular_basis`: fused real Cartesian spherical harmonics (`lmax <= 4`) with closed-form backward.
   - `dpa4c_cutoff_envelope`: fused $C^3$ quintic cutoff envelope and exact derivative.
   - `dpa4c_packed_l2_to_stf`: fused degree-2 packed-to-STF `3x3` conversion and backward.
@@ -136,16 +139,17 @@ Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this
 
 Standalone 6,912-atom `(6,6,6)` profile (`phase3_bench.py`, isolated fresh process):
 - Native Eager `.pt` (GPU neighbor): `146.36 ms` median, `11.82 GiB` peak VRAM
-- Full FlagGems Eager (`Excl div + DPA4C` + Plan 2 fusions + `add_bias_last_dim` + `bmm_small_k64` + `linalg_inv_ex`): **`60.46 ms`** median (`min 59.98 ms`, **`2.42x`** vs BW1101 native GPU-nbor `.pt`), `3.32 GiB` peak VRAM (`3.56x` reduction), Pure ATen coverage **`443/479 = 92.48%`** (`457/493 = 92.70%` incl. custom ops), **`Self CUDA = 31.42 ms`**, `Self CPU = 64.85 ms`
+- FlagGems Eager (`Excl div + DPA4C` + Plan 2 fusions + `add_bias_last_dim` + `bmm_small_k64` + `linalg_inv_ex`, prior to Item 1/2): **`60.46 ms`** median (`min 59.98 ms`, **`2.42x`** vs BW1101 native GPU-nbor `.pt`), `3.32 GiB` peak VRAM (`3.56x` reduction), Pure ATen coverage **`443/479 = 92.48%`**
 
-Sequential 5-scale dynamic sweep (`phase5_hipgraph_bench.py`, `exclude=DEFAULT_EAGER_EXCLUDE`, `max_graph_signatures=8`):
+Sequential 5-scale dynamic sweep (`phase5_hipgraph_bench.py`, with `dpa4c_build_edge_graph`, `edge_bucket_size=4096`, `hygon_rocblas_sgemm`, `exclude=DEFAULT_EAGER_EXCLUDE`, `max_graph_signatures=8`):
 
 | Supercell | Atoms | Native GPU-nbor `.pt` (ms) | FlagGems Eager (ms) | FlagGems Eager + HIP Graph (ms) | Peak VRAM (GiB) | Pure ATen Cov | Force `rel_l2` vs Nat |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
-| `(4, 4, 4)` | 2,048 | 40.56 | 52.38 | **20.69** (`min 20.55`) | 1.25 | 92.48% (`443/479`) | `7.55e-06` |
-| `(8, 4, 4)` | 4,096 | 78.03 | 54.91 | **28.01** (`min 27.90`) | 1.65 | 92.48% (`443/479`) | `7.46e-06` |
-| `(8, 5, 4)` | 5,120 | 98.63 | 57.00 | **31.95** (`min 31.81`) | 1.86 | 92.48% (`443/479`) | `7.49e-06` |
-| `(6, 6, 6)` | 6,912 | 146.90 | 60.70 | **38.42** (`min 38.24`) | 2.23 | 92.48% (`443/479`) | `7.36e-06` |
-| `(8, 8, 4)` | 8,192 | 181.88 | 62.06 | **42.86** (`min 42.68`) | 2.51 | 92.48% (`443/479`) | `7.43e-06` |
+| `(4, 4, 4)` | 2,048 | 40.38 | 48.18 | **17.73** (`min 17.67`) | 1.23 | 91.10% (`399/438`) | `7.43e-06` |
+| `(8, 4, 4)` | 4,096 | 77.95 | 49.33 | **23.74** (`min 23.63`) | 1.58 | 91.10% (`399/438`) | `7.45e-06` |
+| `(8, 5, 4)` | 5,120 | 99.09 | 51.13 | **26.77** (`min 26.65`) | 1.75 | 91.10% (`399/438`) | `7.52e-06` |
+| `(6, 6, 6)` | 6,912 | 146.81 | 53.98 | **29.53** (`min 29.39`) | 2.05 | 91.10% (`399/438`) | `7.38e-06` |
+| `(8, 8, 4)` | 8,192 | 182.20 | 56.69 | **35.62** (`min 35.51`) | 2.28 | 91.10% (`399/438`) | `7.46e-06` |
 
-6,912-atom HIP Graph + FlagGems Eager MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU **`31.01%`**, Actual Folded MFU **`7.68%`** (`3.82x` speedup vs BW1101 native GPU-nbor `.pt`, `1.98x` faster than H100 native Eager `.pt` `76.19 ms`).
+- **6,912-atom MFU** (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU **`40.35%`**, Actual Folded MFU **`10.00%`** (**`4.97x`** speedup vs BW1101 native GPU-nbor `.pt`, **`2.58x`** faster than H100 native Eager `.pt` `76.19 ms`).
+- **MD Edge-Jitter Bucket-Hit Verification** (`sigma = 0.05 A` coordinate perturbation across 5 frames on 6,912 atoms): real edge count fluctuates across `344,304–346,154`, all padded into bucket `348,160` (`edge_bucket_size=4096`) with **only 1 HIP Graph capture** (`captures = 1`, zero re-captures) and strict FP32 accuracy (`max rel_E = 1.28e-09`, `max rel_F = 2.33e-06`, `max rel_V = 5.11e-07` vs GPU-nbor native `.pt`).
