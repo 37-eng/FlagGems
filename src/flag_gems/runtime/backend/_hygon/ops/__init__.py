@@ -114,6 +114,7 @@ from .special_chebyshev_polynomial_w import (
     special_chebyshev_polynomial_w_out,
 )
 from .split_with_sizes_copy import split_with_sizes_copy
+from .sqrt import sqrt, sqrt_
 from .tile import tile
 from .unique import _unique2
 from .unique_dim import unique_dim
@@ -223,6 +224,8 @@ __all__ = [
     "special_chebyshev_polynomial_w",
     "special_chebyshev_polynomial_w_out",
     "split_with_sizes_copy",
+    "sqrt",
+    "sqrt_",
     "SUPPORTED_FP8_DTYPE",
     "tile",
     "true_divide",

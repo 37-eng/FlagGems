@@ -67,6 +67,8 @@ def div_complex_kernel_hygon_fp64(ar, ai, br, bi):
 @pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def true_div_func(x, y):
+    if tl.constexpr(x.dtype == tl.float32) and tl.constexpr(y.dtype == tl.float32):
+        return tl.div_rn(x, y)
     return x / y
 
 
@@ -82,12 +84,16 @@ def complex_real_div_fp64_func(x, y):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def true_div_func_tensor_scalar(x, y):
+    if tl.constexpr(x.dtype == tl.float32):
+        return tl.div_rn(x, y.to(tl.float32))
     return x / y
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def true_div_func_scalar_tensor(x, y):
+    if tl.constexpr(y.dtype == tl.float32):
+        return tl.div_rn(x.to(tl.float32), y)
     return x / y
 
 

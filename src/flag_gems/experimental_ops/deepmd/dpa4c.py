@@ -107,13 +107,34 @@ def dpa4c_neighbor_search(
     return gpu_search_ijs(positions, cell, periodic, rcut, device, lib_path=lib_path)
 
 
+try:
+    from torch._subclasses.fake_tensor import FakeTensor as _FakeTensor
+except Exception:
+    _FakeTensor = ()
+
+_TENSOR_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _to_cached_tensor(arr, ref: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if isinstance(arr, torch.Tensor):
+        return arr.to(device=ref.device, dtype=dtype)
+    if _FakeTensor and isinstance(ref, _FakeTensor):
+        return torch.as_tensor(arr[...], device=ref.device, dtype=dtype)
+    key = (id(arr), getattr(arr, "nbytes", -1), ref.device, dtype)
+    cached = _TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    t = torch.as_tensor(arr[...], device=ref.device, dtype=dtype)
+    _TENSOR_CACHE[key] = t
+    return t
+
+
 def _to_tensor(arr, ref: torch.Tensor) -> torch.Tensor:
-    t = (
-        arr
-        if isinstance(arr, torch.Tensor)
-        else torch.as_tensor(arr[...], device=ref.device, dtype=ref.dtype)
-    )
-    return t.to(device=ref.device, dtype=ref.dtype)
+    return _to_cached_tensor(arr, ref, ref.dtype)
+
+
+def _to_index_tensor(arr, ref: torch.Tensor, dtype: torch.dtype = torch.int64) -> torch.Tensor:
+    return _to_cached_tensor(arr, ref, dtype)
 
 
 @contextmanager
@@ -271,16 +292,8 @@ def dpa4c_export_context(
             and spin_payload is None
             and spin_onsite is None
         ):
-            c_idx = torch.as_tensor(
-                self.angular_channel_index,
-                device=amplitude.device,
-                dtype=torch.int64,
-            )
-            h_idx = torch.as_tensor(
-                self.angular_harmonic_index,
-                device=amplitude.device,
-                dtype=torch.int64,
-            )
+            c_idx = _to_index_tensor(self.angular_channel_index, amplitude, torch.int64)
+            h_idx = _to_index_tensor(self.angular_harmonic_index, amplitude, torch.int64)
             dst_i64 = dst.to(torch.int64)
             if verbose:
                 print(

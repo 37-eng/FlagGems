@@ -14,6 +14,11 @@ from .dpa4c import (
     dpa4c_radial_swiglu,
     register_dpa4c_ops,
 )
+from .dpa4c_eager import (
+    DEFAULT_EAGER_EXCLUDE,
+    audit_aten_coverage,
+    dpa4c_eager_context,
+)
 from .dpa4c_gemm_fusion import dpa4c_pair_table_folding
 from .gpu_neighbor import gpu_neighbor_search, gpu_search_ijs
 from .neighbors import HygonNeighbors
@@ -56,6 +61,9 @@ __all__ = [
     "dpa4c_aggregate_moments",
     "dpa4c_neighbor_search",
     "dpa4c_pair_table_folding",
+    "dpa4c_eager_context",
+    "audit_aten_coverage",
+    "DEFAULT_EAGER_EXCLUDE",
     "gpu_neighbor_search",
     "gpu_search_ijs",
 ]

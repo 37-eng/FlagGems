@@ -235,13 +235,92 @@ def _volume(shape):
 
 
 def _assert_index_in_bounds(index, upper_bound):
-    # Validate before scatter so an in-place call leaves its input unchanged on error.
+    if index.numel() == 0:
+        return
+    # Single combined bool check; bypassed when caller sets FLAGGEMS_SKIP_INDEX_SYNC=1
+    if os.environ.get("FLAGGEMS_SKIP_INDEX_SYNC", "0") == "1":
+        return
     lower, upper = torch.ops.aten.aminmax.default.redispatch(
         _FALLBACK_KEYSET, index, dim=None, keepdim=False
     )
     assert (
         lower.item() >= 0 and upper.item() < upper_bound
     ), "0 <= index < self.size(dim)"
+
+
+def _can_use_last_dim_path(inp, dim, index, src):
+    return (
+        src.numel() > 0
+        and inp.ndim == src.ndim
+        and dim == inp.ndim - 1
+        and index.ndim == 1
+        and index.dtype in (torch.int32, torch.int64)
+        and inp.dtype == src.dtype
+        and inp.dtype in (torch.float32, torch.float16, torch.int32, torch.int64)
+        and index.numel() == src.size(dim)
+        and inp.is_contiguous()
+        and src.is_contiguous()
+        and all(inp.size(i) == src.size(i) for i in range(inp.ndim - 1))
+    )
+
+
+@libentry()
+@triton.jit
+def _index_add_last_dim_kernel(
+    out,
+    index,
+    src,
+    M,
+    out_dim,
+    index_len,
+    alpha,
+    GRID_X,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    block_id = ext.program_id(1).to(tl.int64) * GRID_X + ext.program_id(0).to(tl.int64)
+    grid_k = tl.cdiv(index_len, BLOCK_K)
+    pid_m = block_id // grid_k
+    pid_k = block_id % grid_k
+
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+    row_mask = rows < M
+    col_mask = cols < index_len
+
+    dst_col = tl.load(index + cols, mask=col_mask, other=0).to(tl.int64)
+    valid_col = col_mask & (dst_col >= 0) & (dst_col < out_dim)
+    src_off = rows[:, None] * index_len + cols[None, :]
+    out_off = rows[:, None] * out_dim + dst_col[None, :]
+    mask = row_mask[:, None] & valid_col[None, :]
+    vals = tl.load(src + src_off, mask=mask, other=0) * alpha
+    tl.atomic_add(out + out_off, vals, mask=mask, sem="relaxed")
+
+
+def _run_last_dim_path(out, dim, index, src, alpha):
+    M = _volume(src.shape[:-1])
+    index_len = index.numel()
+    block_k = min(128, max(16, triton.next_power_of_2(index_len)))
+    block_m = 64 if block_k <= 16 else (16 if block_k <= 64 else 8)
+    grid_m = triton.cdiv(M, block_m)
+    grid_k = triton.cdiv(index_len, block_k)
+    total_blocks = grid_m * grid_k
+    grid_x = min(total_blocks, 65535)
+    grid_y = triton.cdiv(total_blocks, grid_x)
+    with torch_device_fn.device(out.device):
+        _index_add_last_dim_kernel[(grid_x, grid_y, 1)](
+            out,
+            index,
+            src,
+            M,
+            out.size(dim),
+            index_len,
+            alpha,
+            grid_x,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+        )
+    return out
 
 
 def _can_use_contiguous_suffix_path(inp, dim, index, src):
@@ -473,6 +552,10 @@ def index_add(inp, dim, index, src, alpha=1):
         )
         if res is not None:
             return res.to(inp.dtype) if accumulate_fp32 else res
+    if _can_use_last_dim_path(inp, normalized_dim, index, src):
+        _assert_index_in_bounds(index, inp.size(dim))
+        out = inp.clone()
+        return _run_last_dim_path(out, normalized_dim, index.contiguous(), src, alpha)
 
     assert ((0 <= index) * (index < inp.size(dim))).equal(
         torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
@@ -532,6 +615,9 @@ def index_add_(inp, dim, index, src, alpha=1):
             if accumulate_fp32:
                 inp.copy_(res)
             return inp
+    if _can_use_last_dim_path(inp, normalized_dim, index, src):
+        _assert_index_in_bounds(index, inp.size(dim))
+        return _run_last_dim_path(inp, normalized_dim, index.contiguous(), src, alpha)
 
     assert ((0 <= index) * (index < inp.size(dim))).equal(
         torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)

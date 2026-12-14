@@ -31,6 +31,46 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit
+def sum_dim_kernel_non_inner_tiled(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    K,
+    GRID_X,
+    BLOCK_M: tl.constexpr,
+    TILE_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
+        input_ptr.dtype.element_ty == tl.bfloat16
+    ):
+        cdtype = tl.float32
+    else:
+        cdtype = input_ptr.dtype.element_ty
+
+    block_id = ext.program_id(1).to(tl.int64) * GRID_X + ext.program_id(0).to(tl.int64)
+    m_off = block_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    m_mask = m_off < M
+    k_off = tl.arange(0, BLOCK_K).to(tl.int64)
+    k_mask = k_off < K
+
+    acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=cdtype)
+    base_m = m_off * (N * K)
+    for n in range(0, N, TILE_N):
+        n_off = n + tl.arange(0, TILE_N).to(tl.int64)
+        n_mask = n_off < N
+        ptrs = input_ptr + base_m[:, None, None] + n_off[None, :, None] * K + k_off[None, None, :]
+        mask = m_mask[:, None, None] & n_mask[None, :, None] & k_mask[None, None, :]
+        vals = tl.load(ptrs, mask=mask, other=0.0).to(cdtype)
+        acc += tl.sum(vals, axis=1)
+
+    out_ptrs = output_ptr + m_off[:, None] * K + k_off[None, :]
+    tl.store(out_ptrs, acc, mask=m_mask[:, None] & k_mask[None, :])
+
+
+@libentry()
+@triton.jit
 def sum_kernel_1(
     inp,
     mid,
@@ -221,6 +261,76 @@ def sum_dim_kernel_inner(
 
 
 @libentry()
+@triton.jit
+def sum_dim_kernel_non_inner_tiled(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    K,
+    GRID_X,
+    BLOCK_M: tl.constexpr,
+    TILE_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
+        input_ptr.dtype.element_ty == tl.bfloat16
+    ):
+        cdtype = tl.float32
+    else:
+        cdtype = input_ptr.dtype.element_ty
+
+    block_id = ext.program_id(1).to(tl.int64) * GRID_X + ext.program_id(0).to(tl.int64)
+    m_off = block_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    m_mask = m_off < M
+    k_off = tl.arange(0, BLOCK_K).to(tl.int64)
+    k_mask = k_off < K
+
+    acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=cdtype)
+    base_m = m_off * (N * K)
+    for n in range(0, N, TILE_N):
+        n_off = n + tl.arange(0, TILE_N).to(tl.int64)
+        n_mask = n_off < N
+        ptrs = input_ptr + base_m[:, None, None] + n_off[None, :, None] * K + k_off[None, None, :]
+        mask = m_mask[:, None, None] & n_mask[None, :, None] & k_mask[None, None, :]
+        vals = tl.load(ptrs, mask=mask, other=0.0).to(cdtype)
+        acc += tl.sum(vals, axis=1)
+
+    out_ptrs = output_ptr + m_off[:, None] * K + k_off[None, :]
+    tl.store(out_ptrs, acc, mask=m_mask[:, None] & k_mask[None, :])
+
+
+@libentry()
+@triton.jit
+def sum_dim_kernel_small_inner(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    GRID_X,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
+        input_ptr.dtype.element_ty == tl.bfloat16
+    ):
+        cdtype = tl.float32
+    else:
+        cdtype = input_ptr.dtype.element_ty
+
+    block_id = ext.program_id(1).to(tl.int64) * GRID_X + ext.program_id(0).to(tl.int64)
+    rows = block_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    row_mask = rows < M
+    cols = tl.arange(0, BLOCK_N).to(tl.int64)
+    col_mask = cols < N
+    offsets = rows[:, None] * N + cols[None, :]
+    mask = row_mask[:, None] & col_mask[None, :]
+    vals = tl.load(input_ptr + offsets, mask=mask, other=0).to(cdtype)
+    out = tl.sum(vals, axis=1)
+    tl.store(output_ptr + rows, out, mask=row_mask)
+
+
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("naive_reduction"),
     key=["M", "N"],
@@ -242,7 +352,10 @@ def sum_dim_kernel(
         cdtype = inp.dtype.element_ty
 
     # Map the program id to the row of inp it should compute.
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = (
+        ext.program_id(0).to(tl.int64) * BLOCK_M
+        + tl.arange(0, BLOCK_M)[:, None].to(tl.int64)
+    )
     inp = inp + pid * N
     out = out + pid
     row_mask = pid < M
@@ -251,7 +364,7 @@ def sum_dim_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(inp + cols, mask, other=0).to(cdtype)
         _sum += a
@@ -302,22 +415,61 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
         with torch_device_fn.device(inp.device):
             if K > 1:
-                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                sum_dim_kernel_non_inner[grid](
-                    out,
-                    inp,
-                    M,
-                    N,
-                    K,
-                )
+                if K <= 16 and M >= 64:
+                    block_k = max(1, triton.next_power_of_2(K))
+                    block_m = 64 if block_k <= 4 else (32 if block_k <= 8 else 16)
+                    tile_n = 16 if N >= 16 else max(1, triton.next_power_of_2(N))
+                    num_blocks = triton.cdiv(M, block_m)
+                    grid_x = min(num_blocks, 65535)
+                    grid_y = triton.cdiv(num_blocks, grid_x)
+                    sum_dim_kernel_non_inner_tiled[(grid_x, grid_y, 1)](
+                        out,
+                        inp,
+                        M,
+                        N,
+                        K,
+                        grid_x,
+                        BLOCK_M=block_m,
+                        TILE_N=tile_n,
+                        BLOCK_K=block_k,
+                    )
+                else:
+                    grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+                    sum_dim_kernel_non_inner[grid](
+                        out,
+                        inp,
+                        M,
+                        N,
+                        K,
+                    )
             else:
-                grid = (M, 1, 1)
-                sum_dim_kernel_inner[grid](
-                    out,
-                    inp,
-                    M,
-                    N,
-                )
+                if N <= 64 or M > 65535:
+                    if N <= 64:
+                        block_n = max(1, triton.next_power_of_2(N))
+                        block_m = 256 if block_n <= 8 else (128 if block_n <= 16 else 64)
+                        num_blocks = triton.cdiv(M, block_m)
+                        grid_x = min(num_blocks, 65535)
+                        grid_y = triton.cdiv(num_blocks, grid_x)
+                        sum_dim_kernel_small_inner[(grid_x, grid_y, 1)](
+                            out,
+                            inp,
+                            M,
+                            N,
+                            grid_x,
+                            BLOCK_M=block_m,
+                            BLOCK_N=block_n,
+                        )
+                    else:
+                        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+                        sum_dim_kernel[grid](inp, out, M, N)
+                else:
+                    grid = (M, 1, 1)
+                    sum_dim_kernel_inner[grid](
+                        out,
+                        inp,
+                        M,
+                        N,
+                    )
         if not keepdim and not _out_provided:
             out = out.squeeze(dim=dim)
         return out

@@ -132,10 +132,12 @@ def mm_kernel(
         a = tl.load(
             a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
             mask=mask_k[None, :],
+            other=0.0,
         )
         b = tl.load(
             b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
             mask=mask_k[:, None],
+            other=0.0,
         )
 
     if a.dtype != b.dtype:
@@ -180,6 +182,11 @@ def get_higher_dtype(a, b):
             return a
 
 
+def _mm_tile_config(M, N, K):
+    block_k = 16 if K <= 16 else 32
+    return (64, 64, block_k, 8, 1, 4)
+
+
 def mm(a, b):
     logger.debug("GEMS_HYGON MM")
     device = a.device
@@ -195,6 +202,7 @@ def mm(a, b):
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
+    bm, bn, bk, gm, stages, warps = _mm_tile_config(M, N, K)
     # launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
@@ -213,12 +221,12 @@ def mm(a, b):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
-            GROUP_M=8,
-            num_stages=1,
-            num_warps=4,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=gm,
+            num_stages=stages,
+            num_warps=warps,
             num_ldmatrixes=0,
             IS_FP64=a.dtype == torch.float64,
         )
@@ -238,6 +246,7 @@ def mm_out(a, b, *, out):
     _, N = b.shape
     # allocates output
     c = out
+    bm, bn, bk, gm, stages, warps = _mm_tile_config(M, N, K)
     # launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
@@ -256,12 +265,12 @@ def mm_out(a, b, *, out):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
-            GROUP_M=8,
-            num_stages=1,
-            num_warps=4,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=gm,
+            num_stages=stages,
+            num_warps=warps,
             num_ldmatrixes=0,
             IS_FP64=a.dtype == torch.float64,
         )

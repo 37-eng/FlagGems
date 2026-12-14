@@ -119,8 +119,16 @@ def bmm_kernel(
             else:
                 mask_b = mask_k[:, None] & mask_n[None, :]
 
-        a = tl.load(a_ptrs, mask_a)
-        b = tl.load(b_ptrs, mask_b)
+        a = (
+            tl.load(a_ptrs)
+            if (DIVISIBLE_K and DIVISIBLE_M)
+            else tl.load(a_ptrs, mask_a, other=0.0)
+        )
+        b = (
+            tl.load(b_ptrs)
+            if (DIVISIBLE_K and DIVISIBLE_N)
+            else tl.load(b_ptrs, mask_b, other=0.0)
+        )
 
         offs_k += TILE_K
         a_ptrs += TILE_K * stride_ak

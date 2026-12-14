@@ -98,3 +98,47 @@ from flag_gems.experimental_ops.deepmd import register_ops
 
 deepmd_ops = register_ops("/path/to/lib")
 ```
+
+
+## DPA4C-Plus Eager Mode (`dpa4c_eager_context`, ≥ 80% ATen Coverage)
+
+For strict Eager `.pt` inference where FlagGems overrides ATen kernels at runtime (`flag_gems.use_gems()`), use `dpa4c_eager_context` together with `audit_aten_coverage`:
+
+```python
+from deepmd.infer import DeepPot
+from flag_gems.experimental_ops.deepmd import audit_aten_coverage, dpa4c_eager_context
+
+model = DeepPot("DPA4C-Plus-OMol25-100M-v20260820.pt", auto_batch_size=False)
+
+with dpa4c_eager_context("/path/to/flaggems-lib"):
+    cov = audit_aten_coverage(lambda: model.eval(*inputs))
+    print(f"Pure ATen CUDA compute coverage: {cov['aten_coverage_pct']:.2f}%")
+    energy, force, virial = model.eval(*inputs)
+```
+
+Key Hygon BW1101 (`gfx938:sramecc+:xnack-`) Eager optimizations included in this branch:
+- `ops/sum.py`: 2D-grid `sum_dim_kernel_small_inner` (`K=1, N<=64`, `tl.int64` offsets, `grid_x <= 65535`) and `sum_dim_kernel_non_inner_tiled`.
+- `ops/index_select.py`: coalesced `index_select_dim0_kernel` and `index_select_last_dim_kernel` avoiding `dim_compress` + transpose copies.
+- `runtime/backend/_hygon/ops/index_add.py`: static `_index_add_last_dim_kernel` and `FLAGGEMS_SKIP_INDEX_SYNC` option eliminating blocking D2H `.equal()` syncs while preserving in-kernel bounds masks.
+- `runtime/backend/_hygon/ops/sqrt.py`: IEEE round-to-nearest `tl.sqrt_rn` kernel avoiding approximate `v_sqrt_f32` drift.
+- `runtime/backend/_hygon/ops/mul.py` & `ops/add.py`: `mul_1d_contig_kernel` and `add_1d_contig_kernel`.
+- `runtime/backend/_hygon/ops/mm.py` & `ops/bmm.py`: `(64, 64, 32)` tile config for `(359426, 688) x (688, 768)` and `other=0.0` peel/mask guards.
+- `runtime/backend/_hygon/__init__.py`: `CUSTOMIZED_UNUSED_OPS = ("concat", "concatenate")` so autograd flows through `aten::cat`.
+
+### Verified 5-Scale Dynamic Results (AlMgCu Strict FP32 on BW1101)
+
+Standalone 6,912-atom `(6,6,6)` profile (`phase3_bench.py`, isolated fresh process):
+- Native Eager `.pt` (GPU neighbor): `145.97 ms` median, `11.82 GiB` peak VRAM
+- Full FlagGems Eager (`Excl div + DPA4C`): `104.73 ms` median (`1.39x`), `3.40 GiB` peak VRAM (`3.48x` less), Pure ATen coverage `739/780 = 94.74%`, `Self CUDA = 50.76 ms`
+
+Sequential 5-scale dynamic sweep (`phase4_5scale.py`, `exclude=DEFAULT_EAGER_EXCLUDE`):
+
+| Supercell | Atoms | Native GPU-nbor `.pt` (ms) | Phase 2 Base FlagGems (ms) | Phase 3 Full FlagGems (ms) | Pure ATen Cov | Force `rel_l2` | Virial `rel_l2` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `(4, 4, 4)` | 2,048 | 52.82 | 108.18 | 98.42 | 94.74% (`739/780`) | `7.45e-06` | `4.47e-07` |
+| `(8, 4, 4)` | 4,096 | 95.00 | 136.19 | 99.58 | 94.74% (`739/780`) | `7.48e-06` | `4.91e-07` |
+| `(8, 5, 4)` | 5,120 | 125.02 | 190.49 | 104.34 | 94.74% (`739/780`) | `7.50e-06` | `5.02e-07` |
+| `(6, 6, 6)` | 6,912 | 163.08 | 152.68 | 100.72 | 94.74% (`739/780`) | `7.35e-06` | `4.49e-07` |
+| `(8, 8, 4)` | 8,192 | 181.74 | 169.47 | 105.22 | 94.74% (`739/780`) | `7.44e-06` | `4.45e-07` |
+
+6,912-atom sweep MFU (`BW1101` strict FP32 SGEMM peak `40.71 TFLOPS`, native `F_ref = 485.018 GFLOPs`, folded `F_fold = 120.153 GFLOPs`): Equivalent MFU `11.83%`, Actual Folded MFU `2.93%`.

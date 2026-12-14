@@ -21,6 +21,11 @@ vendor_info = VendorDescriptor(
     triton_extra_name="hip",
 )
 
-CUSTOMIZED_UNUSED_OPS = ()
+# concat/concatenate are CompositeImplicitAutograd aliases of cat; registering them on CUDA
+# bypasses AutogradCUDA. Leaving them unpatched routes torch.concat -> aten::cat (FlagGems).
+CUSTOMIZED_UNUSED_OPS = (
+    "concat",
+    "concatenate",
+)
 
 __all__ = ["*"]
