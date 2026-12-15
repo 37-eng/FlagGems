@@ -211,6 +211,12 @@ def _load_hygon_rocblas():
     for path in candidates:
         if path.is_file():
             try:
+                # Ensure PyTorch's DTK/rocBLAS Tensile library lookup is initialized before
+                # loading libhygon_mm_rocblas.so from outside /opt/dtk/lib.
+                if torch.cuda.is_available():
+                    torch.cuda.init()
+                    if hasattr(torch._C, "_cuda_getCurrentBlasHandle"):
+                        torch._C._cuda_getCurrentBlasHandle()
                 lib = ctypes.CDLL(str(path))
                 c_vp = ctypes.c_void_p
                 c_i = ctypes.c_int
