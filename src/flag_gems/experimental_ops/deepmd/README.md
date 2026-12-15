@@ -23,6 +23,7 @@ FlagOS 仍作为应用层入口。当 FlagGems 接管 `aten::bmm`、`aten::addmm
 | `dpa4c_pair_table_folding` | `dpa4c_gemm_fusion.py` | 单电荷态 `OrderedPairFiLM` 查表折叠：将 `[E, 688]×[688, 768]` 及边 SwiGLU/tanh 从 $O(E)$ 边级前移至 $O(T^2)$ 元素对级。 |
 | `dpa4c_radial_swiglu` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | 零预激活融合线性层 + SwiGLU 前向/反向（支持 `CPU`/`CUDA`/`Meta`/`Autograd`），消除 `[E, 2H]` 预激活显存落盘。 |
 | `dpa4c_edge_film_mode_env` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | 融合元素对查表 + FiLM + 径向模态点积 + 截断包络前向/反向，配合 `[H, C+R]` 联合投影消除 `[E, C, R]` 中间张量与 `N=4/K=4` 极窄矩阵乘。 |
+| `dpa4c_pair_film_prologue` / `dpa4c_edge_film_dense_mode_env` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | 去掉查表折叠（`enable_pair_table_folding=False`，保留完整 `485.018 GFLOPs`）时的边轴 `OrderedPairFiLM` 前置查表偏置 SwiGLU 与后置有界 FiLM/模态/包络融合算子（6,912 原子实际 MFU `25.24%`，`47.21 ms` / `4.50 GiB`）。 |
 | `dpa4c_aggregate_moments` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | 零拼接 $O(E)$ 计数排序 CSR 矩聚合（支持任意有序/无序 `dst` 且零主机同步）+ `(C=128, B=16, A=95)` 无分支专用反向（含通用回退）。 |
 | `dpa4c_build_edge_graph` | `dpa4c_ops.hip` (`libdpa4c_ops.so`) | 单核融合边矢量计算（`r_j - r_i + S @ box`，支持 FP32/FP64、多帧与单帧无偏移快路径）+ 边桶对齐填充（`edge_bucket_size`）。 |
 

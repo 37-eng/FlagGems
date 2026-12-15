@@ -229,6 +229,7 @@ def dpa4c_eager_context(
     max_graph_signatures: int = 8,
     edge_bucket_size: int = 4096,
     force_single_state: bool = True,
+    enable_pair_table_folding: bool = True,
     skip_index_sync: bool = True,
     record: bool = False,
     log_path: str | Path | None = None,
@@ -251,6 +252,7 @@ def dpa4c_eager_context(
                     dpa4c_export_context(
                         library_dir,
                         force_single_state=force_single_state,
+                        enable_pair_table_folding=enable_pair_table_folding,
                         verbose=False,
                     )
                 )

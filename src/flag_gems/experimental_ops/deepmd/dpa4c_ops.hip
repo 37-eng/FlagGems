@@ -2188,6 +2188,426 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> build_edge_graph_meta(
   };
 }
 
+// ================= 9. UNFOLDED EDGE-AXIS PAIR FILM PROLOGUE & DENSE MODE ENV =================
+
+__global__ __launch_bounds__(256) void pair_film_prologue_kernel(
+    const float* __restrict__ pre_act_tbl,   // [P, 2*H]
+    const int64_t* __restrict__ pair_idx,    // [E]
+    const float* __restrict__ bias,          // [nf or E, 2*H]
+    const int64_t* __restrict__ edge_frame,  // [E] or nullptr
+    float* __restrict__ out_hidden,          // [E, H]
+    int64_t E,
+    int64_t bias_rows,
+    int H
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x);
+  if (e >= E) return;
+
+  int64_t p = pair_idx[e];
+  int64_t b_row = edge_frame ? edge_frame[e] : (bias_rows == 1 ? 0 : e);
+  int stride2 = 2 * H;
+  const float* pa = pre_act_tbl + p * stride2;
+  const float* bi = bias + b_row * stride2;
+  float* out = out_hidden + e * H;
+
+  for (int c = threadIdx.x; c < H; c += blockDim.x) {
+    float a = pa[c] + bi[c];
+    float b = pa[H + c] + bi[H + c];
+    float silu_a = a / (1.0f + expf(-a));
+    out[c] = silu_a * b;
+  }
+}
+
+at::Tensor pair_film_prologue_cuda(
+    const at::Tensor& pre_act_tbl,
+    const at::Tensor& pair_idx,
+    const at::Tensor& bias,
+    const at::Tensor& edge_frame_idx
+) {
+  TORCH_CHECK(pre_act_tbl.is_cuda() && pair_idx.is_cuda() && bias.is_cuda(),
+              "dpa4c_pair_film_prologue inputs must be CUDA tensors");
+  TORCH_CHECK(pre_act_tbl.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+              "dpa4c_pair_film_prologue expects float32 tensors");
+  auto pac = pre_act_tbl.contiguous();
+  auto pc = pair_idx.to(at::kLong).contiguous();
+  auto bc = bias.contiguous();
+  int64_t E = pc.numel();
+  int two_h = static_cast<int>(pac.size(1));
+  TORCH_CHECK(two_h % 2 == 0, "pre_act_tbl width must be even, got ", two_h);
+  int H = two_h / 2;
+  int64_t bias_rows = bc.size(0);
+  TORCH_CHECK(bc.dim() == 2 && bc.size(1) == two_h, "bias shape mismatch");
+
+  at::Tensor efc;
+  const int64_t* ef_ptr = nullptr;
+  if (edge_frame_idx.numel() > 0) {
+    TORCH_CHECK(edge_frame_idx.is_cuda() && edge_frame_idx.numel() == E, "edge_frame_idx length mismatch");
+    efc = edge_frame_idx.to(at::kLong).contiguous();
+    ef_ptr = efc.data_ptr<int64_t>();
+  } else {
+    TORCH_CHECK(bias_rows == 1 || bias_rows == E,
+                "When edge_frame_idx is empty, bias must have 1 or E rows, got ", bias_rows, " vs E=", E);
+  }
+
+  auto out = at::empty({E, H}, pac.options());
+  if (E == 0) return out;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  hipLaunchKernelGGL(
+      pair_film_prologue_kernel,
+      dim3(static_cast<unsigned int>(E)),
+      dim3(256),
+      0,
+      stream,
+      pac.data_ptr<float>(),
+      pc.data_ptr<int64_t>(),
+      bc.data_ptr<float>(),
+      ef_ptr,
+      out.data_ptr<float>(),
+      E,
+      bias_rows,
+      H);
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "pair_film_prologue_kernel failed");
+  return out;
+}
+
+at::Tensor pair_film_prologue_cpu(
+    const at::Tensor& pre_act_tbl,
+    const at::Tensor& pair_idx,
+    const at::Tensor& bias,
+    const at::Tensor& edge_frame_idx
+) {
+  int64_t H = pre_act_tbl.size(1) / 2;
+  auto gathered = pre_act_tbl.index_select(0, pair_idx);
+  at::Tensor bi = (edge_frame_idx.numel() > 0) ? bias.index_select(0, edge_frame_idx) : bias;
+  auto pre = gathered + bi;
+  auto a = pre.slice(1, 0, H);
+  auto b = pre.slice(1, H, 2 * H);
+  return at::silu(a) * b;
+}
+
+at::Tensor pair_film_prologue_meta(
+    const at::Tensor& pre_act_tbl,
+    const at::Tensor& pair_idx,
+    const at::Tensor& bias,
+    const at::Tensor& edge_frame_idx
+) {
+  return at::empty_symint({pair_idx.sym_size(0), pre_act_tbl.sym_size(1) / 2}, pre_act_tbl.options());
+}
+
+template <int R>
+__global__ __launch_bounds__(128) void edge_film_dense_mode_env_fwd_kernel(
+    const float* __restrict__ radial,          // [E, C]
+    const float* __restrict__ modes,           // [E, R]
+    const float* __restrict__ envelope,        // [E]
+    const int64_t* __restrict__ pair_idx,      // [E]
+    const float* __restrict__ raw_logits,      // [E, C*(2+R)]
+    const float* __restrict__ base_shift_tbl,  // [P, C]
+    float* __restrict__ out,                   // [E, C]
+    int64_t E,
+    int C,
+    float output_scale
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x);
+  if (e >= E) return;
+
+  int64_t p = pair_idx[e];
+  float env = envelope[e];
+  float m_r[R];
+  #pragma unroll
+  for (int r = 0; r < R; ++r) {
+    m_r[r] = modes[e * R + r];
+  }
+  const float* rl = raw_logits + e * (C * (2 + R));
+  const float* bs = base_shift_tbl + p * C;
+
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    float sc = 1.0f + tanhf(output_scale * rl[c]);
+    float sh = bs[c] + tanhf(output_scale * rl[C + c]);
+    float val = fmaf(radial[e * C + c], sc, sh);
+    const float* rl_mix = rl + 2 * C + c * R;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float mix_r = tanhf(output_scale * rl_mix[r]);
+      val = fmaf(mix_r, m_r[r], val);
+    }
+    out[e * C + c] = val * env;
+  }
+}
+
+template <int R>
+__global__ __launch_bounds__(128) void edge_film_dense_mode_env_bwd_kernel(
+    const float* __restrict__ grad_out,        // [E, C]
+    const float* __restrict__ radial,          // [E, C]
+    const float* __restrict__ modes,           // [E, R]
+    const float* __restrict__ envelope,        // [E]
+    const int64_t* __restrict__ pair_idx,      // [E]
+    const float* __restrict__ raw_logits,      // [E, C*(2+R)]
+    const float* __restrict__ base_shift_tbl,  // [P, C]
+    float* __restrict__ grad_radial,           // [E, C]
+    float* __restrict__ grad_modes,            // [E, R]
+    float* __restrict__ grad_env,              // [E]
+    int64_t E,
+    int C,
+    float output_scale
+) {
+  int64_t e = static_cast<int64_t>(blockIdx.x);
+  if (e >= E) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 6;
+  const int lane = tid & 63;
+
+  int64_t p = pair_idx[e];
+  float env = envelope[e];
+  float m_r[R];
+  #pragma unroll
+  for (int r = 0; r < R; ++r) {
+    m_r[r] = modes[e * R + r];
+  }
+  const float* rl = raw_logits + e * (C * (2 + R));
+  const float* bs = base_shift_tbl + p * C;
+
+  float acc_env = 0.0f;
+  float acc_m[R];
+  #pragma unroll
+  for (int r = 0; r < R; ++r) acc_m[r] = 0.0f;
+
+  for (int c = tid; c < C; c += blockDim.x) {
+    float go = grad_out[e * C + c];
+    float sc = 1.0f + tanhf(output_scale * rl[c]);
+    float sh = bs[c] + tanhf(output_scale * rl[C + c]);
+    float rad = radial[e * C + c];
+    float raw = fmaf(rad, sc, sh);
+    float g_raw = go * env;
+    grad_radial[e * C + c] = g_raw * sc;
+
+    const float* rl_mix = rl + 2 * C + c * R;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float u = tanhf(output_scale * rl_mix[r]);
+      raw = fmaf(u, m_r[r], raw);
+      acc_m[r] = fmaf(g_raw, u, acc_m[r]);
+    }
+    acc_env = fmaf(go, raw, acc_env);
+  }
+
+  auto wf_sum = [](float v) {
+    v += __shfl_down(v, 32, 64);
+    v += __shfl_down(v, 16, 64);
+    v += __shfl_down(v, 8, 64);
+    v += __shfl_down(v, 4, 64);
+    v += __shfl_down(v, 2, 64);
+    v += __shfl_down(v, 1, 64);
+    return v;
+  };
+
+  acc_env = wf_sum(acc_env);
+  #pragma unroll
+  for (int r = 0; r < R; ++r) acc_m[r] = wf_sum(acc_m[r]);
+
+  __shared__ float s_red[2][R + 1];
+  if (lane == 0) {
+    s_red[warp][0] = acc_env;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) s_red[warp][r + 1] = acc_m[r];
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    grad_env[e] = s_red[0][0] + s_red[1][0];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+      grad_modes[e * R + r] = s_red[0][r + 1] + s_red[1][r + 1];
+    }
+  }
+}
+
+at::Tensor edge_film_dense_mode_env_fwd_cuda(
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  auto rc = radial.contiguous(), mc = modes.contiguous(), ec = envelope.contiguous();
+  auto pc = pair_idx.to(at::kLong).contiguous();
+  auto rlc = raw_logits.contiguous(), bsc = base_shift_tbl.contiguous();
+  int64_t E = rc.size(0);
+  int C = static_cast<int>(rc.size(1));
+  int R = static_cast<int>(mc.size(1));
+  TORCH_CHECK(rlc.dim() == 2 && rlc.size(0) == E && rlc.size(1) == C * (2 + R),
+              "raw_logits shape mismatch");
+  auto out = at::empty({E, C}, rc.options());
+  if (E == 0) return out;
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>(E));
+  dim3 block(128);
+  float osf = static_cast<float>(output_scale);
+  if (R == 4) {
+    hipLaunchKernelGGL((edge_film_dense_mode_env_fwd_kernel<4>), grid, block, 0, stream,
+                       rc.data_ptr<float>(), mc.data_ptr<float>(), ec.data_ptr<float>(),
+                       pc.data_ptr<int64_t>(), rlc.data_ptr<float>(), bsc.data_ptr<float>(),
+                       out.data_ptr<float>(), E, C, osf);
+  } else if (R == 2) {
+    hipLaunchKernelGGL((edge_film_dense_mode_env_fwd_kernel<2>), grid, block, 0, stream,
+                       rc.data_ptr<float>(), mc.data_ptr<float>(), ec.data_ptr<float>(),
+                       pc.data_ptr<int64_t>(), rlc.data_ptr<float>(), bsc.data_ptr<float>(),
+                       out.data_ptr<float>(), E, C, osf);
+  } else {
+    TORCH_CHECK(false, "Unsupported R=", R);
+  }
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "edge_film_dense_mode_env_fwd_kernel failed");
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> edge_film_dense_mode_env_bwd_cuda(
+    const at::Tensor& grad_out,
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  auto goc = grad_out.contiguous(), rc = radial.contiguous(), mc = modes.contiguous(), ec = envelope.contiguous();
+  auto pc = pair_idx.to(at::kLong).contiguous();
+  auto rlc = raw_logits.contiguous(), bsc = base_shift_tbl.contiguous();
+  int64_t E = rc.size(0);
+  int C = static_cast<int>(rc.size(1));
+  int R = static_cast<int>(mc.size(1));
+  auto gr = at::empty({E, C}, rc.options());
+  auto gm = at::empty({E, R}, mc.options());
+  auto ge = at::empty({E}, ec.options());
+  if (E == 0) return {gr, gm, ge};
+  hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid(static_cast<unsigned int>(E));
+  dim3 block(128);
+  float osf = static_cast<float>(output_scale);
+  if (R == 4) {
+    hipLaunchKernelGGL((edge_film_dense_mode_env_bwd_kernel<4>), grid, block, 0, stream,
+                       goc.data_ptr<float>(), rc.data_ptr<float>(), mc.data_ptr<float>(), ec.data_ptr<float>(),
+                       pc.data_ptr<int64_t>(), rlc.data_ptr<float>(), bsc.data_ptr<float>(),
+                       gr.data_ptr<float>(), gm.data_ptr<float>(), ge.data_ptr<float>(), E, C, osf);
+  } else if (R == 2) {
+    hipLaunchKernelGGL((edge_film_dense_mode_env_bwd_kernel<2>), grid, block, 0, stream,
+                       goc.data_ptr<float>(), rc.data_ptr<float>(), mc.data_ptr<float>(), ec.data_ptr<float>(),
+                       pc.data_ptr<int64_t>(), rlc.data_ptr<float>(), bsc.data_ptr<float>(),
+                       gr.data_ptr<float>(), gm.data_ptr<float>(), ge.data_ptr<float>(), E, C, osf);
+  } else {
+    TORCH_CHECK(false, "Unsupported R=", R);
+  }
+  TORCH_CHECK(hipGetLastError() == hipSuccess, "edge_film_dense_mode_env_bwd_kernel failed");
+  return {gr, gm, ge};
+}
+
+at::Tensor edge_film_dense_mode_env_fwd_cpu(
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  int64_t C = radial.size(1), R = modes.size(1);
+  auto logits = raw_logits * output_scale;
+  auto sc = 1.0 + at::tanh(logits.slice(1, 0, C));
+  auto sh = base_shift_tbl.index_select(0, pair_idx) + at::tanh(logits.slice(1, C, 2 * C));
+  auto mx = at::tanh(logits.slice(1, 2 * C, 2 * C + C * R)).reshape({-1, C, R});
+  auto raw = radial * sc + sh + (mx * modes.unsqueeze(1)).sum(-1);
+  return raw * envelope.unsqueeze(1);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> edge_film_dense_mode_env_bwd_cpu(
+    const at::Tensor& grad_out,
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  int64_t C = radial.size(1), R = modes.size(1);
+  auto logits = raw_logits * output_scale;
+  auto sc = 1.0 + at::tanh(logits.slice(1, 0, C));
+  auto sh = base_shift_tbl.index_select(0, pair_idx) + at::tanh(logits.slice(1, C, 2 * C));
+  auto mx = at::tanh(logits.slice(1, 2 * C, 2 * C + C * R)).reshape({-1, C, R});
+  auto raw = radial * sc + sh + (mx * modes.unsqueeze(1)).sum(-1);
+  auto g_raw = grad_out * envelope.unsqueeze(1);
+  auto gr = g_raw * sc;
+  auto gm = (g_raw.unsqueeze(-1) * mx).sum(1);
+  auto ge = (grad_out * raw).sum(1);
+  return {gr, gm, ge};
+}
+
+at::Tensor edge_film_dense_mode_env_fwd_meta(
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  return at::empty_symint({radial.sym_size(0), radial.sym_size(1)}, radial.options());
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> edge_film_dense_mode_env_bwd_meta(
+    const at::Tensor& grad_out,
+    const at::Tensor& radial,
+    const at::Tensor& modes,
+    const at::Tensor& envelope,
+    const at::Tensor& pair_idx,
+    const at::Tensor& raw_logits,
+    const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  return {
+      at::empty_symint({radial.sym_size(0), radial.sym_size(1)}, radial.options()),
+      at::empty_symint({modes.sym_size(0), modes.sym_size(1)}, modes.options()),
+      at::empty_symint({envelope.sym_size(0)}, envelope.options()),
+  };
+}
+
+class EdgeFilmDenseModeEnvFunction : public torch::autograd::Function<EdgeFilmDenseModeEnvFunction> {
+ public:
+  static at::Tensor forward(
+      torch::autograd::AutogradContext* ctx,
+      const at::Tensor& radial, const at::Tensor& modes, const at::Tensor& envelope,
+      const at::Tensor& pair_idx, const at::Tensor& raw_logits, const at::Tensor& base_shift_tbl,
+      double output_scale
+  ) {
+    ctx->saved_data["output_scale"] = output_scale;
+    ctx->save_for_backward({radial, modes, envelope, pair_idx, raw_logits, base_shift_tbl});
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_edge_film_dense_mode_env_fwd_impl", "")
+        .typed<at::Tensor(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, double)>();
+    return op.call(radial, modes, envelope, pair_idx, raw_logits, base_shift_tbl, output_scale);
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grad_outputs) {
+    auto s = ctx->get_saved_variables();
+    double output_scale = ctx->saved_data["output_scale"].toDouble();
+    static auto op = c10::Dispatcher::singleton()
+        .findSchemaOrThrow("flag_gems_deepmd::dpa4c_edge_film_dense_mode_env_bwd", "")
+        .typed<std::tuple<at::Tensor, at::Tensor, at::Tensor>(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, double)>();
+    auto [gr, gm, ge] = op.call(grad_outputs[0], s[0], s[1], s[2], s[3], s[4], s[5], output_scale);
+    return {gr, gm, ge, at::Tensor(), at::Tensor(), at::Tensor(), at::Tensor()};
+  }
+};
+
+at::Tensor edge_film_dense_mode_env_autograd(
+    const at::Tensor& radial, const at::Tensor& modes, const at::Tensor& envelope,
+    const at::Tensor& pair_idx, const at::Tensor& raw_logits, const at::Tensor& base_shift_tbl,
+    double output_scale
+) {
+  return EdgeFilmDenseModeEnvFunction::apply(
+      radial, modes, envelope, pair_idx, raw_logits, base_shift_tbl, output_scale);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
@@ -2211,6 +2631,10 @@ TORCH_LIBRARY_FRAGMENT(flag_gems_deepmd, m) {
   m.def("dpa4c_packed_l2_to_stf_bwd(Tensor grad_out) -> Tensor");
   m.def("dpa4c_packed_l2_to_stf(Tensor packed) -> Tensor");
   m.def("dpa4c_build_edge_graph(Tensor i_idx, Tensor j_idx, Tensor shifts, Tensor nf_id, Tensor coord, Tensor? box, Tensor frame_offsets, SymInt edge_capacity) -> (Tensor, Tensor, Tensor)");
+  m.def("dpa4c_pair_film_prologue(Tensor pre_act_tbl, Tensor pair_idx, Tensor bias, Tensor edge_frame_idx) -> Tensor");
+  m.def("dpa4c_edge_film_dense_mode_env_fwd_impl(Tensor radial, Tensor modes, Tensor envelope, Tensor pair_idx, Tensor raw_logits, Tensor base_shift_tbl, float output_scale) -> Tensor");
+  m.def("dpa4c_edge_film_dense_mode_env_bwd(Tensor grad_out, Tensor radial, Tensor modes, Tensor envelope, Tensor pair_idx, Tensor raw_logits, Tensor base_shift_tbl, float output_scale) -> (Tensor, Tensor, Tensor)");
+  m.def("dpa4c_edge_film_dense_mode_env(Tensor radial, Tensor modes, Tensor envelope, Tensor pair_idx, Tensor raw_logits, Tensor base_shift_tbl, float output_scale) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
@@ -2228,6 +2652,9 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CPU, m) {
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cpu);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cpu);
   m.impl("dpa4c_build_edge_graph", &build_edge_graph_cpu);
+  m.impl("dpa4c_pair_film_prologue", &pair_film_prologue_cpu);
+  m.impl("dpa4c_edge_film_dense_mode_env_fwd_impl", &edge_film_dense_mode_env_fwd_cpu);
+  m.impl("dpa4c_edge_film_dense_mode_env_bwd", &edge_film_dense_mode_env_bwd_cpu);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
@@ -2245,6 +2672,9 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, CUDA, m) {
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_cuda);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_cuda);
   m.impl("dpa4c_build_edge_graph", &build_edge_graph_cuda);
+  m.impl("dpa4c_pair_film_prologue", &pair_film_prologue_cuda);
+  m.impl("dpa4c_edge_film_dense_mode_env_fwd_impl", &edge_film_dense_mode_env_fwd_cuda);
+  m.impl("dpa4c_edge_film_dense_mode_env_bwd", &edge_film_dense_mode_env_bwd_cuda);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
@@ -2262,6 +2692,9 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, Meta, m) {
   m.impl("dpa4c_packed_l2_to_stf_fwd_impl", &packed_l2_to_stf_fwd_meta);
   m.impl("dpa4c_packed_l2_to_stf_bwd", &packed_l2_to_stf_bwd_meta);
   m.impl("dpa4c_build_edge_graph", &build_edge_graph_meta);
+  m.impl("dpa4c_pair_film_prologue", &pair_film_prologue_meta);
+  m.impl("dpa4c_edge_film_dense_mode_env_fwd_impl", &edge_film_dense_mode_env_fwd_meta);
+  m.impl("dpa4c_edge_film_dense_mode_env_bwd", &edge_film_dense_mode_env_bwd_meta);
 }
 
 TORCH_LIBRARY_IMPL(flag_gems_deepmd, Autograd, m) {
@@ -2271,4 +2704,5 @@ TORCH_LIBRARY_IMPL(flag_gems_deepmd, Autograd, m) {
   m.impl("dpa4c_angular_basis", &angular_basis_autograd);
   m.impl("dpa4c_cutoff_envelope", &cutoff_envelope_autograd);
   m.impl("dpa4c_packed_l2_to_stf", &packed_l2_to_stf_autograd);
+  m.impl("dpa4c_edge_film_dense_mode_env", &edge_film_dense_mode_env_autograd);
 }

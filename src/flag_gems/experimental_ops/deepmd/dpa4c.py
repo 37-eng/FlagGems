@@ -131,6 +131,33 @@ def dpa4c_build_edge_graph(
     )
 
 
+def dpa4c_pair_film_prologue(
+    pre_act_tbl: torch.Tensor,
+    pair_idx: torch.Tensor,
+    bias: torch.Tensor,
+    edge_frame_idx: torch.Tensor,
+) -> torch.Tensor:
+    """Fused pair_latent gather + frame bias addition + SwiGLU for unfolded OrderedPairFiLM."""
+    return torch.ops.flag_gems_deepmd.dpa4c_pair_film_prologue(
+        pre_act_tbl, pair_idx, bias, edge_frame_idx
+    )
+
+
+def dpa4c_edge_film_dense_mode_env(
+    radial: torch.Tensor,
+    modes: torch.Tensor,
+    envelope: torch.Tensor,
+    pair_idx: torch.Tensor,
+    raw_logits: torch.Tensor,
+    base_shift_tbl: torch.Tensor,
+    output_scale: float = 0.1,
+) -> torch.Tensor:
+    """Fused scaled tanh heads + base_shift gather + FiLM + radial mode dot + envelope."""
+    return torch.ops.flag_gems_deepmd.dpa4c_edge_film_dense_mode_env(
+        radial, modes, envelope, pair_idx, raw_logits, base_shift_tbl, float(output_scale)
+    )
+
+
 def dpa4c_neighbor_search(
     positions: torch.Tensor,
     cell: torch.Tensor | None,
@@ -182,6 +209,7 @@ def dpa4c_export_context(
     library_dir: str | Path,
     *,
     force_single_state: bool = True,
+    enable_pair_table_folding: bool = True,
     verbose: bool = False,
 ):
     """Enable all FlagGems DPA4C-Plus operator fusions during ``dp --pt-expt freeze`` or eager runs."""
@@ -196,6 +224,7 @@ def dpa4c_export_context(
 
     register_dpa4c_ops(library_dir)
 
+    orig_evaluate_graph = DescrptDPA4CDP.evaluate_graph
     orig_call_hidden = SwiGLUMLP.call_hidden
     orig_build_edge = DescrptDPA4CDP.build_edge_features
     orig_agg_moments = DescrptDPA4CDP.aggregate_moments
@@ -243,14 +272,45 @@ def dpa4c_export_context(
     def _patched_build_edge_features(
         self, graph, atype, pair_latent, edge_hidden_bias=None, conditioned_spin=None
     ):
-        if (
+        is_compact_bias = (
+            isinstance(edge_hidden_bias, tuple) and len(edge_hidden_bias) == 2
+        )
+        can_joint = (
             isinstance(graph.edge_vec, torch.Tensor)
             and graph.edge_vec.dtype == torch.float32
-            and edge_hidden_bias is None
             and conditioned_spin is None
             and self.radial_mode_head is not None
             and self.radial_modes in (2, 4)
-        ):
+        )
+        if can_joint and edge_hidden_bias is not None:
+            bias_t, edge_frame_idx = (
+                edge_hidden_bias
+                if is_compact_bias
+                else (
+                    edge_hidden_bias,
+                    graph.edge_index[1].new_empty((0,), dtype=torch.int64),
+                )
+            )
+            can_joint = (
+                self.pair_film.spin_channels == 0
+                and len(self.pair_film.network.layers) == 2
+                and isinstance(pair_latent[0], torch.Tensor)
+                and pair_latent[0].dtype == torch.float32
+                and isinstance(bias_t, torch.Tensor)
+                and bias_t.is_cuda
+                and bias_t.dtype == torch.float32
+            )
+            if not can_joint:
+                if is_compact_bias:
+                    edge_hidden_bias = (
+                        bias_t.index_select(0, edge_frame_idx)
+                        if edge_frame_idx.numel() > 0
+                        else bias_t.expand(graph.edge_index.shape[1], -1)
+                    )
+                return orig_build_edge(
+                    self, graph, atype, pair_latent, edge_hidden_bias, conditioned_spin
+                )
+        if can_joint:
             import array_api_compat
             from deepmd.dpmodel.utils.neighbor_graph import apply_pair_exclusion
 
@@ -311,23 +371,57 @@ def dpa4c_export_context(
                 torch.int64
             )
             pre_activation, base_shift = pair_latent
-            scale_tbl, shift_tbl, mixing_tbl, _, _ = self.pair_film.heads(
-                pre_activation, base_shift
-            )
-            if verbose:
-                print(
-                    f"[FlagGems][HIT-3] flag_gems_deepmd::dpa4c_edge_film_mode_env "
-                    f"rad={tuple(radial.shape)} modes={tuple(modes.shape)} tbl={tuple(mixing_tbl.shape)}",
-                    flush=True,
+            if edge_hidden_bias is None:
+                scale_tbl, shift_tbl, mixing_tbl, _, _ = self.pair_film.heads(
+                    pre_activation, base_shift
                 )
-            enveloped_amp = dpa4c_edge_film_mode_env(
-                radial, modes, envelope[:, 0], pair_index, scale_tbl, shift_tbl, mixing_tbl
-            )
+                if verbose:
+                    print(
+                        f"[FlagGems][HIT-3] flag_gems_deepmd::dpa4c_edge_film_mode_env "
+                        f"rad={tuple(radial.shape)} modes={tuple(modes.shape)} tbl={tuple(mixing_tbl.shape)}",
+                        flush=True,
+                    )
+                enveloped_amp = dpa4c_edge_film_mode_env(
+                    radial, modes, envelope[:, 0], pair_index, scale_tbl, shift_tbl, mixing_tbl
+                )
+            else:
+                h_pair = dpa4c_pair_film_prologue(
+                    pre_activation.detach(),
+                    pair_index,
+                    bias_t.detach(),
+                    edge_frame_idx,
+                )
+                w_pair_out = _to_tensor(
+                    self.pair_film.network.layers[-1].w, h_pair
+                ).detach()
+                raw_logits = torch.matmul(h_pair, w_pair_out)
+                if verbose:
+                    print(
+                        f"[FlagGems][HIT-3B] unfolded_pair_film_fused "
+                        f"h_pair={tuple(h_pair.shape)} w_out={tuple(w_pair_out.shape)}",
+                        flush=True,
+                    )
+                enveloped_amp = dpa4c_edge_film_dense_mode_env(
+                    radial,
+                    modes,
+                    envelope[:, 0],
+                    pair_index,
+                    raw_logits,
+                    base_shift.detach(),
+                    float(self.pair_film.network.output_scale),
+                )
             return (
                 enveloped_amp,
                 self.build_angular_basis(direction) * mask,
                 envelope[:, 0],
                 None,
+            )
+        if is_compact_bias:
+            bias_t, edge_frame_idx = edge_hidden_bias
+            edge_hidden_bias = (
+                bias_t.index_select(0, edge_frame_idx)
+                if edge_frame_idx.numel() > 0
+                else bias_t.expand(graph.edge_index.shape[1], -1)
             )
         return orig_build_edge(
             self, graph, atype, pair_latent, edge_hidden_bias, conditioned_spin
@@ -463,8 +557,83 @@ def dpa4c_export_context(
             return dpa4c_packed_l2_to_stf(packed)
         return orig_packed_l2_to_stf(packed)
 
+    def _patched_evaluate_graph_unfolded(
+        self, graph, atype, type_embedding, spin=None, charge_spin=None
+    ):
+        import array_api_compat
+        from deepmd.dpmodel.utils.neighbor_graph import frame_id_from_n_node
+
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        type_namespace = array_api_compat.array_namespace(type_embedding)
+        if type_namespace is not xp:
+            type_embedding = xp.asarray(
+                type_embedding,
+                dtype=graph.edge_vec.dtype,
+                device=array_api_compat.device(graph.edge_vec),
+            )
+        dst = graph.edge_index[1]
+        n_total = atype.shape[0]
+
+        type_shift, pair_hidden_bias, edge_hidden_bias = None, None, None
+        if self.charge_spin_embedding is not None:
+            type_shift, pair_hidden_bias = self.charge_spin_embedding.call(charge_spin)
+            frame_index = frame_id_from_n_node(graph.n_node, n_total)
+            type_shift = self.gather_rows(type_shift, frame_index, xp)
+            if (
+                isinstance(graph.edge_vec, torch.Tensor)
+                and graph.edge_vec.is_cuda
+                and graph.edge_vec.dtype == torch.float32
+                and self.pair_film.spin_channels == 0
+                and len(self.pair_film.network.layers) == 2
+            ):
+                if graph.n_node.shape[0] == 1:
+                    edge_frame_idx = dst.new_empty((0,), dtype=torch.int64)
+                else:
+                    edge_frame_idx = self.gather_rows(frame_index, dst, xp)
+                edge_hidden_bias = (pair_hidden_bias, edge_frame_idx)
+            else:
+                edge_hidden_bias = self.gather_rows(
+                    pair_hidden_bias,
+                    self.gather_rows(frame_index, dst, xp),
+                    xp,
+                )
+
+        center_type_embedding = self.build_center_type_features(
+            type_embedding, atype, type_shift
+        )
+        pair_latent = self.pair_film.pair_latent(type_embedding)
+        conditioned_spin = (
+            None
+            if self.spin is None
+            else self.spin.conditioned_spin(self.require_spin(spin), atype)
+        )
+        amplitude, basis, envelope, spin_payload = self.build_edge_features(
+            graph, atype, pair_latent, edge_hidden_bias, conditioned_spin
+        )
+        moments, divisors = self.aggregate_moments(
+            amplitude,
+            basis,
+            envelope,
+            spin_payload,
+            None
+            if conditioned_spin is None
+            else self.spin.onsite_payload(conditioned_spin, atype),
+            dst,
+            n_total,
+        )
+        return (
+            self.build_invariant_descriptor(moments, center_type_embedding, divisors),
+            envelope[:, None],
+        )
+
+    pair_ctx = (
+        dpa4c_pair_table_folding(force_single_state=force_single_state)
+        if enable_pair_table_folding
+        else patch.object(DescrptDPA4CDP, "evaluate_graph", _patched_evaluate_graph_unfolded)
+    )
+
     with (
-        dpa4c_pair_table_folding(force_single_state=force_single_state),
+        pair_ctx,
         patch.object(SwiGLUMLP, "call_hidden", _patched_call_hidden),
         patch.object(DescrptDPA4CDP, "build_edge_features", _patched_build_edge_features),
         patch.object(DescrptDPA4CDP, "aggregate_moments", _patched_aggregate_moments),
